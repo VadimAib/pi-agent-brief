@@ -268,4 +268,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-19, version 0.2.1.*
+*Last updated: 2026-12-19, version 0.2.2.*

@@ -2,7 +2,7 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
-## [0.2.1] — 2026-12-19
+## [0.2.2] — 2026-12-19
 
 ### Added
 - Per-step `skills` (Q67): a `tasks[]`/`chain[]` step may carry its own `skills: [name]` list;
