@@ -2,9 +2,8 @@
 /**
  * tests/harness.mjs — headless dispatch scenarios against a fake `RpcClient`.
  *
- * The thirteen scenarios listed in `.dev/ARCHITECTURE.md` "Testing". This is the
- * `pi-bg-job` pattern: no test framework, no timers without work, one process, a results
- * table, and a non-zero exit on the first failure.
+ * The sixteen scenarios below. This is the house pattern: no test framework, no timers
+ * without work, one process, a results table, and a non-zero exit on the first failure.
  *
  * Run with `npm run test:harness`.
  */

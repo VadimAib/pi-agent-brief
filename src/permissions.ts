@@ -5,7 +5,7 @@
  * `realpathSync`, and it is the point of the module — a rule matched against a lexical
  * path is decorative, because a symlink walks around it.
  *
- * Model (`.dev/ARCHITECTURE.md` "Permission model"):
+ * Model (`README.md` "Permissions model"):
  *
  *   - A rule is `{ action, resource, effect }`. `action` is a tool name, `resource` is a
  *     path or a command line, `effect` is `allow` or `deny`.

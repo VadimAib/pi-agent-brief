@@ -5,7 +5,7 @@
  * returns a value, so the ceiling can be tested without spawning anything. `runner.ts`
  * feeds it `message_end` usage; `records.ts` persists the state it returns.
  *
- * Model (`.dev/ARCHITECTURE.md` "Budget model"):
+ * Model (`README.md` "Budget model"):
  *
  *   - Tokens are always enforced. USD is enforced only when a ceiling is set *and* the
  *     cost is known (Q33: `cost.total` can be zero, which makes a USD ceiling fictional).

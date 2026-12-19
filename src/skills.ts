@@ -5,7 +5,7 @@
  * given the available skills, the agent's field, the per-call list and the user's message,
  * it says what to arm and what to refuse.
  *
- * Model (`.dev/ARCHITECTURE.md` "Skill model"):
+ * Model (`README.md` "Using the `brief` tool", the `skills` bullet):
  *
  *   - `skills: true` is Pi's native loader — hints only, nothing to inject.
  *   - `skills: false` is `noSkills: true` on the child.

@@ -5,7 +5,7 @@
  * network. Every list is sorted by name so the prompt never depends on the order the
  * filesystem happens to return.
  *
- * Format is the lineage-compatible subset documented in .dev/ARCHITECTURE.md. An
+ * Format is the lineage-compatible subset documented in `README.md` ("Writing an agent"). An
  * unknown field is a load error, never silently ignored: a field the author wrote and
  * we dropped is a behaviour change nobody can see.
  */
