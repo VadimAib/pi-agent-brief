@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
   getAgentDir,
+  type AgentToolResult,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -31,7 +32,7 @@ import {
 } from "./budget.ts";
 import { describeDecision, evaluatePermission, type PermissionRule } from "./permissions.ts";
 import { appendBudget, appendChildUsage, appendRun, restoreBudget } from "./records.ts";
-import { briefOutputSchema, formatResult, type BriefOutcome } from "./result.ts";
+import { briefOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
 import {
   RULES_ENV,
   createClient,
@@ -39,7 +40,7 @@ import {
   runChild,
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
-import { executePlan, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps } from "./tool.ts";
+import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps } from "./tool.ts";
 import { agentsListing, createConversationStore, renderCall, renderResult, type BriefDetails } from "./ui.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
@@ -54,6 +55,13 @@ const EXTENSION_ENTRY = fileURLToPath(new URL("../index.ts", import.meta.url));
 
 /** The package's prompt templates, registered with the host via `resources_discover` (Q51). */
 const PACKAGE_PROMPTS_DIR = fileURLToPath(new URL("../prompts", import.meta.url));
+
+/**
+ * The host's `JsonValue` has an index signature that `BriefStructured` deliberately does not:
+ * a public interface with `[key: string]: ...` accepts any typo. The shape is JSON by
+ * construction, so the cast is confined to this boundary.
+ */
+type StructuredContent = NonNullable<AgentToolResult<BriefDetails>["structuredContent"]>;
 
 export default function briefExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
@@ -209,6 +217,11 @@ export default function briefExtension(pi: ExtensionAPI): void {
               agent: Type.Optional(Type.String()),
               task: Type.String(),
               label: Type.Optional(Type.String()),
+              writes: Type.Optional(
+                Type.Boolean({
+                  description: "True if the step may write; false runs it in parallel with other steps.",
+                }),
+              ),
             },
             { required: ["task"] },
           ),
@@ -234,6 +247,11 @@ export default function briefExtension(pi: ExtensionAPI): void {
       timeoutMs: Type.Optional(
         Type.Number({ description: "Wall-clock checkpoint; the session survives for resume." }),
       ),
+      resume: Type.Optional(
+        Type.String({
+          description: "Session file from a previous run; reopens it instead of starting fresh.",
+        }),
+      ),
     }),
     outputSchema: briefOutputSchema,
     promptSnippet: "brief: delegate to an isolated agent with a hard cost ceiling",
@@ -243,7 +261,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
       "Call /agents to see the full list of available agents before choosing one.",
     ],
 
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, _signal, onUpdate, ctx) {
       const planned = planBrief(params);
       if ("error" in planned) {
         return {
@@ -255,6 +273,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
       const plan = planned.plan;
 
       const skills = discoverSkills(ctx.cwd, getAgentDir());
+      const completed: BriefOutcome[] = [];
       const deps: DispatchDeps = {
         cwd: ctx.cwd,
         sessionLimits: sessionLimits(),
@@ -276,6 +295,22 @@ export default function briefExtension(pi: ExtensionAPI): void {
             EXTENSION_ENTRY,
           ),
         runChild,
+        onStep: (outcome) => {
+          if (onUpdate === undefined) return;
+          completed.push(outcome);
+          const blocks = completed.map((entry) => formatResult(entry).content);
+          const latest = completed[completed.length - 1]!;
+          const formatted = formatResult(latest);
+          try {
+            onUpdate({
+              content: [{ type: "text", text: blocks.join("\n\n") }],
+              details: { ...formatted.structuredContent, text: latest.text },
+              structuredContent: formatted.structuredContent as unknown as StructuredContent,
+            });
+          } catch {
+            // Progress is observability; a rendering failure must not lose the step's result.
+          }
+        },
         now: () => Date.now(),
       };
 
@@ -290,11 +325,11 @@ export default function briefExtension(pi: ExtensionAPI): void {
       }
 
       const blocks: string[] = [];
-      let last: BriefDetails | undefined;
+      const structured: BriefStructured[] = [];
       for (const outcome of result.outcomes) {
         const formatted = formatResult(outcome);
         blocks.push(formatted.content);
-        last = { ...formatted.structuredContent, text: outcome.text };
+        structured.push(formatted.structuredContent);
         conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
         appendRun(pi, {
           label: outcome.label,
@@ -307,14 +342,24 @@ export default function briefExtension(pi: ExtensionAPI): void {
       }
       appendBudget(pi, counter.state);
 
+      const lastStructured = structured[structured.length - 1]!;
+      const lastOutcome = result.outcomes[result.outcomes.length - 1]!;
+      const finalStructured: BriefStructured =
+        plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
+      const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
+
       return {
         content: [{ type: "text", text: blocks.join("\n\n") }],
-        details: last ?? {},
-        structuredContent: last ?? {},
+        details,
+        structuredContent: finalStructured as unknown as StructuredContent,
       };
     },
 
-    renderCall: (args, theme) => renderCall(args, theme),
+    renderCall: (args, theme) =>
+      renderCall(args, theme, (name) => {
+        const agent = agents.find((entry) => entry.name === name);
+        return agent === undefined ? true : isWriterAgent(agent);
+      }),
     renderResult: (result, options, theme) => renderResult(result.details as BriefDetails, options.expanded, theme),
   });
 }

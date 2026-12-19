@@ -8,7 +8,8 @@ import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
 import { emptyBudget } from "../src/budget.ts";
 import type { RunOutcome, RunRequest } from "../src/runner.ts";
-import { isWriterAgent, MAX_STEPS, executePlan, planBrief, type DispatchDeps } from "../src/tool.ts";
+import type { BriefOutcome } from "../src/result.ts";
+import { isWriterAgent, isWriterStep, MAX_STEPS, executePlan, planBrief, type DispatchDeps } from "../src/tool.ts";
 
 function agent(name: string, extra: Partial<AgentConfig> = {}): AgentConfig {
   return {
@@ -41,10 +42,12 @@ interface Harness {
   deps: DispatchDeps;
   requests: RunRequest[];
   counter: { state: ReturnType<typeof emptyBudget> };
+  steps: BriefOutcome[];
 }
 
 function harness(agents: AgentConfig[], runs: RunOutcome[] = []): Harness {
   const requests: RunRequest[] = [];
+  const steps: BriefOutcome[] = [];
   const counter = { state: emptyBudget() };
   let index = 0;
   const deps: DispatchDeps = {
@@ -60,9 +63,10 @@ function harness(agents: AgentConfig[], runs: RunOutcome[] = []): Harness {
       index += 1;
       return next;
     },
+    onStep: (result) => steps.push(result),
     now: () => 0,
   };
-  return { deps, requests, counter };
+  return { deps, requests, counter, steps };
 }
 
 describe("planBrief: mode selection", () => {
@@ -308,5 +312,125 @@ describe("isWriterAgent", () => {
 
   it("is false when tools has only read tools", () => {
     expect(isWriterAgent(agent("worker", { tools: ["read", "glob", "grep", "ls"] }))).toBe(false);
+  });
+});
+
+describe("isWriterStep (Q62)", () => {
+  it("falls back to the agent when writes is absent", () => {
+    expect(isWriterStep({ agent: "worker", task: "t", label: "w" }, agent("worker"))).toBe(true);
+    expect(
+      isWriterStep({ agent: "scout", task: "t", label: "s" }, agent("scout", { tools: ["read"] })),
+    ).toBe(false);
+  });
+
+  it("lets an explicit writes override the agent in both directions", () => {
+    expect(
+      isWriterStep({ agent: "worker", task: "t", label: "w", writes: false }, agent("worker")),
+    ).toBe(false);
+    expect(
+      isWriterStep(
+        { agent: "scout", task: "t", label: "s", writes: true },
+        agent("scout", { tools: ["read"] }),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("planBrief: writes and resume (Q62, Q65)", () => {
+  it("accepts writes on a step and rejects a non-boolean", () => {
+    const planned = planBrief({ tasks: [{ task: "a", writes: false }] });
+    expect("plan" in planned && planned.plan.steps[0]!.writes).toBe(false);
+
+    const rejected = planBrief({ tasks: [{ task: "a", writes: "no" }] });
+    expect("error" in rejected && rejected.error).toBe("tasks[0].writes must be a boolean");
+  });
+
+  it("accepts a resume path and rejects an empty one", () => {
+    const planned = planBrief({ task: "continue", resume: "/sessions/old.jsonl" });
+    expect("plan" in planned && planned.plan.resume).toBe("/sessions/old.jsonl");
+
+    const rejected = planBrief({ task: "continue", resume: "  " });
+    expect("error" in rejected && rejected.error).toBe('"resume" must be a non-empty session path');
+  });
+});
+
+describe("executePlan: progress and resume (Q63, Q65)", () => {
+  it("calls onStep once per step, in completion order", async () => {
+    const h = harness([agent("worker", { tools: ["read"] })], [
+      outcome("first"),
+      outcome("second"),
+    ]);
+    await executePlan(
+      { mode: "tasks", steps: [
+        { agent: "worker", task: "a", label: "a" },
+        { agent: "worker", task: "b", label: "b" },
+      ] },
+      h.deps,
+    );
+    expect(h.steps.map((step) => step.label)).toEqual(["a", "b"]);
+  });
+
+  it("does not call onStep for a refused step", async () => {
+    const h = harness([agent("worker")]);
+    h.counter.state = { tokens: 2_000_000, cost: 0, costBasis: "billed", turns: 1, overSinceTurn: 1 };
+    const result = await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] },
+      h.deps,
+    );
+    expect(result.refused).toBeDefined();
+    expect(h.steps).toEqual([]);
+  });
+
+  it("passes the resume path to the child", async () => {
+    const h = harness([agent("worker")]);
+    await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }], resume: "/s.jsonl" },
+      h.deps,
+    );
+    expect(h.requests[0]!.resume).toBe("/s.jsonl");
+  });
+});
+
+describe("planBrief: resume is single-mode only (Q65)", () => {
+  it("rejects resume with tasks[] and chain[]", () => {
+    const tasks = planBrief({ tasks: [{ task: "a" }], resume: "/s.jsonl" });
+    expect("error" in tasks && tasks.error).toBe(
+      '"resume" is only valid with "task", not with "tasks" or "chain"',
+    );
+    const chain = planBrief({ chain: [{ task: "a" }], resume: "/s.jsonl" });
+    expect("error" in chain && chain.error).toBe(
+      '"resume" is only valid with "task", not with "tasks" or "chain"',
+    );
+  });
+});
+
+describe("planBrief: writes is tasks-only (Q62)", () => {
+  it("rejects writes on a chain step", () => {
+    const rejected = planBrief({ chain: [{ task: "a", writes: false }] });
+    expect("error" in rejected && rejected.error).toBe(
+      '"writes" is only valid in "tasks"; "chain" is sequential',
+    );
+  });
+});
+
+describe("executePlan: a failed writer does not poison the lock (Q50)", () => {
+  it("runs the next writer after a spawn failure", async () => {
+    const broken = harness([agent("worker")]);
+    broken.deps.createClient = () => {
+      throw new Error("spawn failed");
+    };
+    await expect(
+      executePlan(
+        { mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] },
+        broken.deps,
+      ),
+    ).rejects.toThrow("spawn failed");
+
+    const healthy = harness([agent("worker")], [outcome("second")]);
+    const result = await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "b", label: "b" }] },
+      healthy.deps,
+    );
+    expect(result.outcomes[0]!.text).toBe("second");
   });
 });

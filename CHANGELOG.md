@@ -2,6 +2,27 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.2.0] — 2026-12-19
+
+### Added
+- `writes` on a `tasks[]`/`chain[]` step: `false` opts a step out of writer serialization, so a `worker` task that only reads runs in parallel. The default is unchanged — an agent with no tool restriction is still a writer.
+- `resume`: a session path from a previous run is reopened instead of starting fresh. Valid only with `task`; the session budget stays shared and the per-call budget is new.
+- Per-step progress: each completed step is reported through the host's update channel, so the call line fills in while the call runs.
+- `steps` on `structuredContent` for `tasks[]` and `chain[]`: every step's envelope, with the last step repeated on top for backward compatibility.
+
+### Changed
+- The call line names the steps and marks the serialized ones: `brief tasks 3: doc-audit*, arch-review, review (* = serialized)`.
+
+### Fixed
+- A failed writer spawn no longer poisons the writer lock for later steps: the lock stores a settled promise, so one `createClient` failure cannot block every subsequent writer.
+- `writes` on a `chain` step is rejected instead of silently ignored; `chain` is sequential by definition.
+- A throwing progress callback no longer fails the delegation; the step's result is returned intact.
+
+### Tests
+- `tests/forks.test.ts` pins ten decisions from a real-task run; three of them (F25, F27, F31) now assert the implemented behaviour.
+- `tests/consistency.test.ts` pins the two intentional mirrors: the text envelope against the TUI header, and the call-line writer marker against `isWriterStep`.
+- Harness: 19 scenarios, including `writes: false` concurrency, the progress callback and resuming a saved session.
+
 ## [0.1.1] — 2026-12-19
 
 ### Fixed
@@ -50,4 +71,4 @@ Background mode, widget, `steer`, workflow engine, fan-out over a list, iterate-
 - `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md`, `CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md` and `LICENSE` only.
 - The three shipped agents are the baseline: `brief` works out of the box, and project or global agents shadow same-named shipped ones.
 
-*Last updated: 2026-12-19, version 0.1.1.*
+*Last updated: 2026-12-19, version 0.2.0.*

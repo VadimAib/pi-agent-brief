@@ -45,9 +45,35 @@ describe("renderCallText", () => {
     expect(renderCallText({ task: "x" })).toBe('brief worker "x"');
   });
 
-  it("counts steps for tasks and chain", () => {
-    expect(renderCallText({ tasks: [{}, {}] })).toBe("brief tasks 2 steps");
-    expect(renderCallText({ chain: [{}] })).toBe("brief chain 1 steps");
+  it("names the steps and marks the ones that will be serialized", () => {
+    expect(renderCallText({ tasks: [{}, {}] })).toBe(
+      "brief tasks 2: worker-1*, worker-2* (* = serialized)",
+    );
+    expect(renderCallText({ chain: [{}] })).toBe("brief chain 1: worker-1");
+  });
+
+  it("uses the step label, then the agent name, then the default", () => {
+    expect(
+      renderCallText({ tasks: [{ label: "doc-audit" }, { agent: "scout" }, {}] }),
+    ).toBe("brief tasks 3: doc-audit*, scout-2*, worker-3* (* = serialized)");
+  });
+
+  it("does not mark a step that will run in parallel", () => {
+    const isWriter = (name: string) => name === "worker";
+    expect(
+      renderCallText({ tasks: [{ agent: "scout" }, { agent: "worker" }] }, isWriter),
+    ).toBe("brief tasks 2: scout-1, worker-2* (* = serialized)");
+    expect(renderCallText({ tasks: [{ agent: "scout" }] }, isWriter)).toBe(
+      "brief tasks 1: scout-1",
+    );
+  });
+
+  it("lets an explicit writes flag override the agent", () => {
+    const isWriter = () => true;
+    expect(renderCallText({ tasks: [{ writes: false }] }, isWriter)).toBe("brief tasks 1: worker-1");
+    expect(renderCallText({ tasks: [{ writes: true }] }, () => false)).toBe(
+      "brief tasks 1: worker-1* (* = serialized)",
+    );
   });
 
   it("collapses whitespace and truncates a long task", () => {
@@ -136,5 +162,11 @@ describe("createConversationStore", () => {
     store.add({ label: "a", text: "1", at: 1 });
     store.clear();
     expect(store.list()).toEqual([]);
+  });
+});
+
+describe("renderCallText: empty tasks", () => {
+  it("does not leave a dangling colon", () => {
+    expect(renderCallText({ tasks: [] })).toBe("brief tasks 0");
   });
 });

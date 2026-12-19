@@ -37,7 +37,7 @@ session budget; a third sets how many children run at once:
 Example:
 
 ```bash
-pi -e ./index.ts --brief-max-tokens 200000 --brief-max-cost-usd 0.50
+pi -ne -e ./index.ts --brief-max-tokens 200000 --brief-max-cost-usd 0.50
 ```
 
 ---
@@ -75,7 +75,11 @@ brief({
   default (`--brief-max-concurrent`, clamped to 8) — except that steps whose agent can
   write (`write`, `edit`, `bash`, or no tool restriction at all) are serialized among
   themselves, so two children never write to one tree at once. Read-only steps keep full
-  concurrency.
+  concurrency. A step may set `writes: false` to opt out when the caller knows the task
+  only reads: the default agent (`worker`) has no tool restriction, so without it a
+  `tasks[]` call with workers runs sequentially. The call line marks the serialized steps
+  with `*`. `writes` is `tasks`-only: a `chain` step rejects it, because `chain` is
+  sequential by definition.
 - `skills` arms skills for the call: `skills: true` uses Pi's native loader (hints only),
   `skills: [name]` injects "read `<path>` before starting" for each named skill, and
   `skills: false` disables skills entirely. A per-call list unions with the agent's own
@@ -85,6 +89,10 @@ brief({
   `.md` values over the global constant (call > agent > global).
 - `timeoutMs` is a wall-clock checkpoint. When it fires, the child is asked to wrap up and
   the session file survives so `resume` can point at it.
+- `resume` takes a session path from a previous run and reopens it instead of starting
+  fresh. It is valid only with `task`: one session path cannot describe N children. The
+  session budget stays shared, so a resume cannot bypass the ceiling; the per-call budget
+  is new.
 
 ### What a run returns
 
@@ -107,8 +115,12 @@ Fields:
 - `session` — the child's session file, or `session=none`
 
 The tool also carries `outputSchema`, so codemode scripts can branch on `status` without
-parsing the envelope. Conversations are retained in memory (last 20 runs) so a digest that
-looks wrong can be re-checked — there is no `resume` viewer in v1.
+parsing the envelope. For `tasks[]` and `chain[]`, `structuredContent` carries every step
+in `steps` and repeats the last step on top, so a script that reads only the top-level
+fields keeps working. While the call runs, each completed step is reported through the
+host's update channel, so the call line fills in as steps finish. Conversations are
+retained in memory (last 20 runs) so a digest that looks wrong can be re-checked — there
+is no `resume` viewer in v1.
 
 ---
 
@@ -245,4 +257,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-19, version 0.1.1.*
+*Last updated: 2026-12-19, version 0.2.0.*

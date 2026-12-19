@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`pi-agent-brief` is pre-1.0 (`0.1.0`). Only the latest published version is supported.
+`pi-agent-brief` is pre-1.0 (`0.2.0`). Only the latest published version is supported.
 
 ## Reporting a vulnerability
 
@@ -53,6 +53,9 @@ The parent's `--tools` list and the agent's `permissions` are a filter, not a ja
 rule set that allows `bash` without a command pattern allows every command. The shipped
 agents are read-only by default; a custom agent that grants `write`, `edit` or `bash`
 inherits the user's full filesystem access.
+
+`resume` reopens a session file: the rules are re-applied for the new agent, but the
+restored conversation may contain results produced under a different agent's rules.
 
 ## Known dependency findings
 

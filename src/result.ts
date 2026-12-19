@@ -49,13 +49,15 @@ export interface BriefStructured {
   contextPercent: number | null;
   sessionFile: string | null;
   truncated: boolean;
+  /** Present for `tasks[]` and `chain[]`: every step's envelope, in input order (Q64). */
+  steps?: BriefStructured[];
 }
 
 /**
  * Declared on the tool so a codemode script can branch on `status` without parsing the
- * envelope (Q29).
+ * envelope (Q29). `steps` carries every step for `tasks[]` and `chain[]` (Q64).
  */
-export const briefOutputSchema = Type.Object({
+const stepFields = {
   label: Type.String(),
   status: Type.Union(BRIEF_STATUSES.map((status) => Type.Literal(status))),
   tokens: Type.Number(),
@@ -64,6 +66,13 @@ export const briefOutputSchema = Type.Object({
   contextPercent: Type.Union([Type.Number(), Type.Null()]),
   sessionFile: Type.Union([Type.String(), Type.Null()]),
   truncated: Type.Boolean(),
+};
+
+const briefStepSchema = Type.Object(stepFields);
+
+export const briefOutputSchema = Type.Object({
+  ...stepFields,
+  steps: Type.Optional(Type.Array(briefStepSchema)),
 });
 
 export interface FormatOptions {

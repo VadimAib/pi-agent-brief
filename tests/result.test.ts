@@ -109,3 +109,17 @@ describe("briefOutputSchema", () => {
     expect(briefOutputSchema.required).toContain("cost");
   });
 });
+
+describe("briefOutputSchema: steps (Q64)", () => {
+  it("declares an optional steps array of the same shape", () => {
+    const steps = briefOutputSchema.properties.steps as { type: string; items: { properties: Record<string, unknown> } };
+    expect(steps.type).toBe("array");
+    expect(Object.keys(steps.items.properties)).toContain("label");
+    expect(Object.keys(steps.items.properties)).toContain("status");
+    expect(Object.keys(steps.items.properties)).toContain("sessionFile");
+  });
+
+  it("does not require steps, so a single call stays valid", () => {
+    expect(briefOutputSchema.required).not.toContain("steps");
+  });
+});

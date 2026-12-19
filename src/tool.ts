@@ -58,6 +58,13 @@ export interface BriefStep {
   agent: string;
   task: string;
   label: string;
+  /** Explicit writer override; absent means "infer from the agent" (Q62). */
+  writes?: boolean;
+}
+
+/** True when this step must wait for other writers: an explicit `writes` wins over the agent (Q62). */
+export function isWriterStep(step: BriefStep, agent: AgentConfig): boolean {
+  return step.writes ?? isWriterAgent(agent);
 }
 
 export interface BriefPlan {
@@ -67,6 +74,8 @@ export interface BriefPlan {
   maxTokens?: number;
   maxCostUsd?: number;
   timeoutMs?: number;
+  /** Session file from a previous run; reopens it instead of starting fresh (Q65). */
+  resume?: string;
 }
 
 function nonEmpty(value: unknown): string | undefined {
@@ -104,7 +113,12 @@ function parseStep(
   const label = labelRaw === undefined ? `${agent}-${index + 1}` : nonEmpty(labelRaw);
   if (label === undefined) return { error: `${where}.label must be a non-empty string` };
 
-  return { step: { agent, task, label } };
+  const writesRaw = entry.writes;
+  if (writesRaw !== undefined && typeof writesRaw !== "boolean") {
+    return { error: `${where}.writes must be a boolean` };
+  }
+
+  return { step: { agent, task, label, ...(writesRaw === undefined ? {} : { writes: writesRaw }) } };
 }
 
 function parseSteps(
@@ -167,6 +181,10 @@ export function planBrief(
     const parsed = parseSteps(args[mode], mode, defaultAgent);
     if ("error" in parsed) return { error: parsed.error };
     steps = parsed.steps;
+    // `chain` is sequential by definition, so `writes` would be a field we accept and drop.
+    if (mode === "chain" && steps.some((step) => step.writes !== undefined)) {
+      return { error: '"writes" is only valid in "tasks"; "chain" is sequential' };
+    }
   }
 
   const plan: BriefPlan = { mode, steps };
@@ -200,6 +218,16 @@ export function planBrief(
     plan.timeoutMs = timeoutMs;
   }
 
+  if (args.resume !== undefined) {
+    const resume = nonEmpty(args.resume);
+    if (resume === undefined) return { error: '"resume" must be a non-empty session path' };
+    // One session path cannot describe N children; a resume is a single-run operation.
+    if (mode !== "single") {
+      return { error: '"resume" is only valid with "task", not with "tasks" or "chain"' };
+    }
+    plan.resume = resume;
+  }
+
   return { plan };
 }
 
@@ -218,6 +246,8 @@ export interface DispatchDeps {
   /** A fresh client per step: every step is its own child process. */
   createClient(agent: AgentConfig): ChildClient;
   runChild(request: RunRequest): Promise<RunOutcome>;
+  /** Called as each step finishes, in completion order, so the caller can stream progress (Q63). */
+  onStep?(outcome: BriefOutcome, index: number, total: number): void;
   /** Injected so the record timestamp is not read from a clock inside a pure module. */
   now(): number;
 }
@@ -311,6 +341,7 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
         sessionLimits: deps.sessionLimits,
         counter: deps.counter,
         ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
+        ...(plan.resume === undefined ? {} : { resume: plan.resume }),
         client: deps.createClient(agent),
         skillPointers: deps.skillPointers(agent, plan.skills),
       });
@@ -322,11 +353,12 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
     // advanced the module-level `writerLock`, so re-reading it would make every step
     // await the newest chain and get the last step's outcome.
     let run: RunOutcome;
-    if (isWriterAgent(agent)) {
+    if (isWriterStep(step, agent)) {
       const previous = writerLock;
       const next = previous.then(runChildStep);
-      writerLock = next;
-      await previous;
+      // Keep the chain alive if this step rejects: a failed spawn must not block later writers.
+      writerLock = next.catch(() => undefined);
+      await previous.catch(() => undefined);
       run = await next;
     } else {
       run = await runChildStep();
@@ -342,12 +374,17 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       const result = await runStep(step, task);
       if ("refused" in result) return { outcomes, refused: result.refused };
       outcomes.push(result);
+      deps.onStep?.(result, outcomes.length - 1, plan.steps.length);
       previous = result.text;
     }
     return { outcomes };
   }
 
-  const results = await pool(plan.steps, deps.maxConcurrent ?? MAX_CONCURRENT, (step) => runStep(step, step.task));
+  const results = await pool(plan.steps, deps.maxConcurrent ?? MAX_CONCURRENT, async (step, index) => {
+    const result = await runStep(step, step.task);
+    if (!("refused" in result)) deps.onStep?.(result, index, plan.steps.length);
+    return result;
+  });
   for (const result of results) {
     if ("refused" in result) return { outcomes, refused: result.refused };
     outcomes.push(result);

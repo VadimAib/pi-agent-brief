@@ -2,7 +2,7 @@
 /**
  * tests/harness.mjs — headless dispatch scenarios against a fake `RpcClient`.
  *
- * The sixteen scenarios below. This is the house pattern: no test framework, no timers
+ * The nineteen scenarios below. This is the house pattern: no test framework, no timers
  * without work, one process, a results table, and a non-zero exit on the first failure.
  *
  * Run with `npm run test:harness`.
@@ -57,6 +57,7 @@ function fakeClient(options = {}) {
     aborts: 0,
     starts: 0,
     stops: 0,
+    switches: [],
   };
 
   const client = {
@@ -94,6 +95,9 @@ function fakeClient(options = {}) {
     },
     async getLastAssistantText() {
       return text;
+    },
+    async switchSession(path) {
+      state.switches.push(path);
     },
   };
 
@@ -373,6 +377,56 @@ scenario("non-writer concurrency", async () => {
   const result = await executePlan(planned.plan, deps({ agents: [readerAgent], clients }));
   equal(result.outcomes.length, 2, "both reader steps ran");
   assert(tracker.peak > 1, `reader steps did not overlap: peak ${tracker.peak}`);
+});
+
+scenario("writes: false restores concurrency (Q62)", async () => {
+  // A worker is a writer by default, so two workers serialize. An explicit
+  // `writes: false` opts the step out and restores concurrency.
+  const tracker = { inFlight: 0, peak: 0 };
+  const clients = [
+    fakeClient({ delayMs: 5, tracker, text: "a done" }),
+    fakeClient({ delayMs: 5, tracker, text: "b done" }),
+  ];
+  const planned = planBrief({
+    tasks: [
+      { agent: "worker", task: "a", writes: false },
+      { agent: "worker", task: "b", writes: false },
+    ],
+  });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const result = await executePlan(planned.plan, deps({ clients }));
+  equal(result.outcomes.length, 2, "both steps ran");
+  assert(tracker.peak > 1, `writes: false did not restore concurrency: peak ${tracker.peak}`);
+});
+
+scenario("progress callback (Q63)", async () => {
+  // Each completed step is reported before the call returns.
+  const seen = [];
+  const clients = [fakeClient({ text: "one" }), fakeClient({ text: "two" })];
+  const planned = planBrief({ tasks: [{ task: "a" }, { task: "b" }] });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const base = deps({ clients });
+  const result = await executePlan(planned.plan, {
+    ...base,
+    onStep: (outcome, index, total) => seen.push({ label: outcome.label, index, total }),
+  });
+  equal(result.outcomes.length, 2, "both steps ran");
+  equal(seen.length, 2, "one callback per step");
+  equal(seen.map((entry) => entry.total), [2, 2], "total is the step count");
+});
+
+scenario("resume a saved session (Q65)", async () => {
+  // A resume path reopens the saved session before the prompt.
+  const { client, state } = fakeClient({ sessionFile: "/sessions/old.jsonl" });
+  const planned = planBrief({ task: "continue", resume: "/sessions/old.jsonl" });
+  assert("plan" in planned, "planBrief rejected a valid resume call");
+
+  const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
+  equal(result.outcomes[0].status, "ok", "status");
+  equal(state.switches, ["/sessions/old.jsonl"], "switched to the saved session");
+  equal(state.prompts, ["continue"], "prompted after switching");
 });
 
 // ---------------------------------------------------------------- runner

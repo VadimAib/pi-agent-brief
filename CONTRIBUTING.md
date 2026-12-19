@@ -13,7 +13,7 @@ npm run test:harness
 is `node tests/harness.mjs`, a headless dispatch suite against a fake `RpcClient`; it
 exits 1 on the first failure.
 
-`pi -e ./index.ts` loads the extension in a throwaway session. It proves the module graph
+`pi -ne -e ./index.ts` loads the extension in a throwaway session. It proves the module graph
 loads and the tool registers; it does not prove a real child spawns.
 
 ## Layer map

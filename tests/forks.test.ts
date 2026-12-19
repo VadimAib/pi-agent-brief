@@ -1,0 +1,262 @@
+/**
+ * tests/forks.test.ts — decisions from the 2026-12-19 real-task run, pinned as they behave.
+ *
+ * A fork is an open decision with two or more options. This file records what the code
+ * does, so a fork the code already answers stops needing a human and a fork it does not
+ * answer stays visibly open. Forks marked IMPLEMENTED were approved and built in 0.2.0;
+ * their tests assert the new behaviour.
+ *
+ * The ids are the ones the changelog and the commit messages use:
+ *   F24 call line, F25 progress, F26 writer serialization, F27 resume,
+ *   F28 default ceilings, F29 task context, F30 foreground, F31 multi-step result.
+ * A failing test means the behaviour changed without the record being updated.
+ */
+
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  runChild: vi.fn(),
+  createClient: vi.fn(() => ({})),
+}));
+
+vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
+  return { ...actual, getAgentDir: vi.fn(() => "/nonexistent/agent-dir") };
+});
+
+vi.mock("../src/runner.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/runner.ts")>();
+  return { ...actual, runChild: mocks.runChild, createClient: mocks.createClient };
+});
+
+import briefExtension from "../src/index.ts";
+import type { RunOutcome, RunRequest } from "../src/runner.ts";
+
+type Handler = (...args: any[]) => any;
+
+interface Api {
+  api: any;
+  handlers: Record<string, Handler[]>;
+  tool: () => any;
+}
+
+function makeApi(): Api {
+  const handlers: Record<string, Handler[]> = {};
+  let definition: any;
+  const api = {
+    on: vi.fn((event: string, handler: Handler) => {
+      (handlers[event] ??= []).push(handler);
+      return () => {};
+    }),
+    registerTool: vi.fn((tool: any) => {
+      definition = tool;
+    }),
+    registerCommand: vi.fn(),
+    registerFlag: vi.fn(),
+    getFlag: vi.fn(() => undefined),
+    appendUsage: vi.fn(),
+    appendEntry: vi.fn(),
+    events: { on: vi.fn(), emit: vi.fn() },
+    ui: { notify: vi.fn() },
+  };
+  return { api, handlers, tool: () => definition };
+}
+
+function outcome(text: string): RunOutcome {
+  return {
+    status: "ok",
+    text,
+    tokens: 10,
+    cost: 0,
+    contextPercent: 5,
+    sessionFile: "/s.jsonl",
+    stderr: "",
+  };
+}
+
+const ctx = {
+  cwd: process.cwd(),
+  model: { provider: "p", id: "m" },
+  thinkingLevel: "low",
+  sessionManager: { getBranch: () => [] },
+};
+
+/** Load the extension, run `session_start`, and hand back the registered tool. */
+async function setup(): Promise<Api> {
+  const made = makeApi();
+  briefExtension(made.api);
+  await made.handlers.session_start![0]!({}, ctx);
+  return made;
+}
+
+afterEach(() => {
+  mocks.runChild.mockReset();
+  mocks.createClient.mockReset();
+  mocks.createClient.mockReturnValue({});
+});
+
+function srcFiles(): string[] {
+  const dir = join(process.cwd(), "src");
+  return readdirSync(dir)
+    .filter((name) => name.endsWith(".ts"))
+    .map((name) => readFileSync(join(dir, name), "utf-8"));
+}
+
+describe("F24 — the call line (implemented)", () => {
+  it("marks a worker step as serialized and leaves a scout step unmarked", async () => {
+    const { tool } = await setup();
+    const line = (args: unknown) => tool().renderCall(args, {} as never).render(120).join("\n");
+
+    expect(line({ tasks: [{ task: "a" }] })).toContain("worker-1*");
+    expect(line({ tasks: [{ agent: "scout", task: "b" }] })).toContain("scout-1");
+    expect(line({ tasks: [{ agent: "scout", task: "b" }] })).not.toContain("scout-1*");
+  });
+});
+
+describe("F25 — is there a progress channel? (implemented, Q63)", () => {
+  it("reports each completed step through onUpdate", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
+    const onUpdate = vi.fn();
+
+    await tool().execute("call-1", { tasks: [{ task: "a" }, { task: "b" }] }, undefined, onUpdate, ctx);
+
+    expect(onUpdate).toHaveBeenCalledTimes(2);
+    // The first update carries one step, the second carries both.
+    expect(onUpdate.mock.calls[0]![0].content[0].text).toContain("worker-1");
+    expect(onUpdate.mock.calls[0]![0].content[0].text).not.toContain("worker-2");
+    expect(onUpdate.mock.calls[1]![0].content[0].text).toContain("worker-2");
+  });
+});
+
+describe("F31 — what shape does a multi-step result have? (implemented, Q64)", () => {
+  it("structuredContent carries every step in `steps`, and the last step on top", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
+
+    const result = await tool().execute(
+      "call-1",
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(result.structuredContent.label).toBe("second");
+    expect(result.structuredContent.steps.map((step: { label: string }) => step.label)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(result.content[0].text).toContain("first");
+    expect(result.content[0].text).toContain("second");
+  });
+
+  it("a single call carries no steps array", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+
+    const result = await tool().execute("call-1", { task: "one" }, undefined, undefined, ctx);
+
+    expect(result.structuredContent.steps).toBeUndefined();
+  });
+});
+
+describe("STATE — a misspelled skill name", () => {
+  it("arms nothing and says nothing", async () => {
+    const { tool } = await setup();
+    const requests: RunRequest[] = [];
+    mocks.runChild.mockImplementation(async (request: RunRequest) => {
+      requests.push(request);
+      return outcome("ok");
+    });
+
+    const result = await tool().execute(
+      "call-1",
+      { task: "do it", skills: ["review-checklst"] },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(requests[0]!.skillPointers).toEqual([]);
+    expect(result.content[0].text).not.toContain("review-checklst");
+    expect(result.isError).toBeUndefined();
+  });
+});
+
+describe("F27 / F30 — parameters the tool does and does not have", () => {
+  it("F27: a resume parameter reopens a saved session (implemented, Q65)", async () => {
+    const { tool } = await setup();
+    expect(Object.keys(tool().parameters.properties)).toContain("resume");
+  });
+
+  it("F30: no background parameter, so the parent turn always waits", async () => {
+    const { tool } = await setup();
+    expect(Object.keys(tool().parameters.properties)).not.toContain("background");
+  });
+});
+
+describe("F4 / F6 / F9 — features the source does not contain", () => {
+  it("F6: no cross-extension API is published", () => {
+    expect(srcFiles().some((text) => text.includes("Symbol.for("))).toBe(false);
+  });
+
+  it("F9: no widget is registered", () => {
+    expect(srcFiles().some((text) => text.includes("registerWidget"))).toBe(false);
+  });
+
+  it("F4: no sandbox is implemented", () => {
+    expect(srcFiles().some((text) => /sandbox/i.test(text))).toBe(false);
+  });
+});
+
+describe("F15 / F21 — configuration forks", () => {
+  it("F15: peer dependencies are pinned to a floor and a major ceiling", () => {
+    const pkg = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8"));
+    expect(pkg.peerDependencies["@earendil-works/pi-coding-agent"]).toBe(">=1.10.0 <2");
+    expect(pkg.peerDependencies["@earendil-works/pi-tui"]).toBe(">=1.10.0 <2");
+    expect(pkg.peerDependencies.typebox).toBe(">=1.3.27 <2");
+  });
+
+  it("F21: the audit findings are documented as accepted", () => {
+    const text = readFileSync(join(process.cwd(), "SECURITY.md"), "utf-8");
+    expect(text).toContain("Known dependency findings");
+  });
+});
+
+describe("F25 — progress must not fail the run", () => {
+  it("a throwing onUpdate leaves the result intact", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+    const onUpdate = vi.fn(() => {
+      throw new Error("render failed");
+    });
+
+    const result = await tool().execute("call-1", { tasks: [{ task: "a" }] }, undefined, onUpdate, ctx);
+
+    expect(result.structuredContent.label).toBe("worker-1");
+    expect(result.isError).toBeUndefined();
+  });
+});
+
+describe("F31 — chain[] carries steps too", () => {
+  it("a chain call reports every step in `steps`", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
+
+    const result = await tool().execute(
+      "call-1",
+      { chain: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(result.structuredContent.steps.map((step: { label: string }) => step.label)).toEqual([
+      "first",
+      "second",
+    ]);
+  });
+});

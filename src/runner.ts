@@ -156,6 +156,8 @@ export interface ChildClient {
   waitForIdle(timeout?: number): Promise<void>;
   getSessionStats(): Promise<ChildStats>;
   getLastAssistantText(): Promise<string | null>;
+  /** Reopen a saved session, so a run that hit a ceiling can continue (Q65). */
+  switchSession(path: string): Promise<unknown>;
 }
 
 export interface ChildStats {
@@ -333,6 +335,8 @@ export interface RunRequest {
    */
   counter: SessionCounter;
   timeoutMs?: number;
+  /** Session file to reopen before prompting; absent means a fresh child (Q65). */
+  resume?: string;
   client: ChildClient;
   skillPointers?: readonly string[];
 }
@@ -415,6 +419,7 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
 
   try {
     await client.start();
+    if (request.resume !== undefined) await client.switchSession(request.resume);
     await client.prompt(composePrompt(request.task, request.skillPointers ?? []));
     const waited = await raceTimeout(client.waitForIdle(), request.timeoutMs);
     if (waited.timedOut) {

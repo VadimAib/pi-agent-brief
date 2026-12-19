@@ -71,6 +71,7 @@ interface FakeClient extends ChildClient {
   abortCount: number;
   startCount: number;
   stopCount: number;
+  switches: string[];
 }
 
 function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
@@ -81,6 +82,7 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     abortCount: 0,
     startCount: 0,
     stopCount: 0,
+    switches: [],
     async start() {
       client.startCount += 1;
     },
@@ -111,6 +113,9 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     },
     async getLastAssistantText() {
       return "the digest";
+    },
+    async switchSession(path) {
+      client.switches.push(path);
     },
   };
   return client;
@@ -458,5 +463,20 @@ describe("runChild", () => {
     const client = fakeClient([]);
     await runChild(request(client, { skillPointers: ["read /s before starting"] }));
     expect(client.prompts[0]).toBe("read /s before starting\n\ndo it");
+  });
+});
+
+describe("runChild: resume (Q65)", () => {
+  it("reopens the saved session before prompting", async () => {
+    const client = fakeClient([]);
+    await runChild(request(client, { resume: "/sessions/old.jsonl" }));
+    expect(client.switches).toEqual(["/sessions/old.jsonl"]);
+    expect(client.prompts).toEqual(["do it"]);
+  });
+
+  it("does not switch when no resume path is given", async () => {
+    const client = fakeClient([]);
+    await runChild(request(client));
+    expect(client.switches).toEqual([]);
   });
 });

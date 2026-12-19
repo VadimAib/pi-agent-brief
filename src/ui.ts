@@ -29,10 +29,46 @@ export interface CallArgs {
   chain?: unknown;
 }
 
+/** The label a step will get, mirroring `parseStep`'s default. */
+function stepLabel(entry: unknown, index: number): string {
+  if (typeof entry === "object" && entry !== null) {
+    const record = entry as Record<string, unknown>;
+    const label = typeof record.label === "string" ? record.label.trim() : "";
+    if (label !== "") return label;
+    const agent = typeof record.agent === "string" ? record.agent.trim() : "";
+    if (agent !== "") return `${agent}-${index + 1}`;
+  }
+  return `worker-${index + 1}`;
+}
+
+/**
+ * True when the step will wait for other writers. Mirrors `isWriterStep` without importing
+ * `tool.ts` (the layer rule forbids it): an explicit `writes` wins, otherwise the caller's
+ * resolver decides, and an unknown agent is treated as a writer.
+ */
+function willSerialize(entry: unknown, isWriter: ((agent: string) => boolean) | undefined): boolean {
+  const record = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : {};
+  if (record.writes === false) return false;
+  if (record.writes === true) return true;
+  const agent = typeof record.agent === "string" && record.agent.trim() !== "" ? record.agent.trim() : "worker";
+  return isWriter === undefined ? true : isWriter(agent);
+}
+
 /** The call line: what the model asked for, before anything ran. */
-export function renderCallText(args: CallArgs): string {
-  if (Array.isArray(args.tasks)) return `brief tasks ${args.tasks.length} steps`;
-  if (Array.isArray(args.chain)) return `brief chain ${args.chain.length} steps`;
+export function renderCallText(args: CallArgs, isWriter?: (agent: string) => boolean): string {
+  if (Array.isArray(args.tasks)) {
+    if (args.tasks.length === 0) return "brief tasks 0";
+    const labels = args.tasks.map((entry, index) => {
+      const label = stepLabel(entry, index);
+      return willSerialize(entry, isWriter) ? `${label}*` : label;
+    });
+    const marked = labels.some((label) => label.endsWith("*"));
+    return `brief tasks ${args.tasks.length}: ${labels.join(", ")}${marked ? " (* = serialized)" : ""}`;
+  }
+  if (Array.isArray(args.chain)) {
+    const labels = args.chain.map((entry, index) => stepLabel(entry, index));
+    return `brief chain ${args.chain.length}: ${labels.join(", ")}`;
+  }
   const agent = typeof args.agent === "string" && args.agent !== "" ? args.agent : "worker";
   const raw = typeof args.task === "string" ? args.task : "";
   const task = raw.replace(/\s+/g, " ").trim();
@@ -113,8 +149,12 @@ export function createConversationStore(limit = 20): ConversationStore {
 }
 
 /** `renderCall` for the tool definition. */
-export function renderCall(args: CallArgs, _theme: Theme): Text {
-  return new Text(renderCallText(args), 1, 0);
+export function renderCall(
+  args: CallArgs,
+  _theme: Theme,
+  isWriter?: (agent: string) => boolean,
+): Text {
+  return new Text(renderCallText(args, isWriter), 1, 0);
 }
 
 /** `renderResult` for the tool definition. */

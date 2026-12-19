@@ -1,0 +1,91 @@
+/**
+ * tests/consistency.test.ts — invariants that span two modules.
+ *
+ * Two concepts have a second implementation on purpose: `ui.ts` cannot import `tool.ts`
+ * (the layer rule), and the TUI header is built from `details` while the text envelope is
+ * built from `outcome`. Neither pair is compared anywhere else, so a change to one side
+ * would leave the other silently stale. These tests turn that drift into a failure.
+ */
+
+import { describe, expect, it } from "vitest";
+import type { AgentConfig } from "../src/agents.ts";
+import { envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
+import { isWriterAgent, isWriterStep, type BriefStep } from "../src/tool.ts";
+import { renderCallText, renderResultText, type BriefDetails } from "../src/ui.ts";
+
+function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
+  return {
+    label: "scout",
+    status: "ok",
+    tokens: 12_400,
+    maxTokens: 150_000,
+    cost: 0.0123,
+    contextPercent: 8,
+    sessionFile: "/sessions/child.jsonl",
+    text: "digest",
+    ...extra,
+  };
+}
+
+function detailsOf(value: BriefOutcome): BriefDetails {
+  return { ...formatResult(value).structuredContent, text: value.text };
+}
+
+describe("envelope: the text and the TUI header agree", () => {
+  it("renders the same line for a complete outcome", () => {
+    const value = outcome();
+    expect(renderResultText(detailsOf(value), false)).toBe(envelopeLine(value));
+  });
+
+  it("agrees when cost, context and session are unknown", () => {
+    const value = outcome({ cost: undefined, contextPercent: undefined, sessionFile: undefined });
+    expect(renderResultText(detailsOf(value), false)).toBe(envelopeLine(value));
+  });
+
+  it("agrees on every status", () => {
+    for (const status of ["ok", "timeout", "aborted", "denied", "error", "refused"] as const) {
+      const value = outcome({ status });
+      expect(renderResultText(detailsOf(value), false)).toBe(envelopeLine(value));
+    }
+  });
+});
+
+function agent(name: string, extra: Partial<AgentConfig> = {}): AgentConfig {
+  return {
+    name,
+    description: `${name} agent`,
+    promptMode: "replace",
+    extensions: true,
+    skills: true,
+    systemPrompt: "",
+    source: "project",
+    filePath: `/agents/${name}.md`,
+    ...extra,
+  };
+}
+
+describe("writer rule: the call line and the dispatcher agree", () => {
+  const agents: Record<string, AgentConfig> = {
+    worker: agent("worker"),
+    scout: agent("scout", { tools: ["read", "glob", "grep", "ls"] }),
+  };
+  const isWriter = (name: string): boolean => {
+    const found = agents[name];
+    return found === undefined ? true : isWriterAgent(found);
+  };
+
+  for (const name of Object.keys(agents)) {
+    for (const writes of [undefined, false, true] as const) {
+      it(`${name} with writes=${String(writes)}`, () => {
+        const step: BriefStep = {
+          agent: name,
+          task: "t",
+          label: "step",
+          ...(writes === undefined ? {} : { writes }),
+        };
+        const marked = renderCallText({ tasks: [step] }, isWriter).includes("step*");
+        expect(marked).toBe(isWriterStep(step, agents[name]!));
+      });
+    }
+  }
+});
