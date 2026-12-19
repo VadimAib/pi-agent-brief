@@ -39,19 +39,19 @@ type Handler = (...args: any[]) => any;
 interface Api {
   api: any;
   handlers: Record<string, Handler[]>;
-  tool: () => any;
+  tool: (name?: string) => any;
 }
 
 function makeApi(): Api {
   const handlers: Record<string, Handler[]> = {};
-  let definition: any;
+  const definitions: Record<string, any> = {};
   const api = {
     on: vi.fn((event: string, handler: Handler) => {
       (handlers[event] ??= []).push(handler);
       return () => {};
     }),
     registerTool: vi.fn((tool: any) => {
-      definition = tool;
+      definitions[tool.name] = tool;
     }),
     registerCommand: vi.fn(),
     registerFlag: vi.fn(),
@@ -61,7 +61,7 @@ function makeApi(): Api {
     events: { on: vi.fn(), emit: vi.fn() },
     ui: { notify: vi.fn() },
   };
-  return { api, handlers, tool: () => definition };
+  return { api, handlers, tool: (name = "brief") => definitions[name] };
 }
 
 function outcome(text: string): RunOutcome {
@@ -192,9 +192,84 @@ describe("F27 / F30 — parameters the tool does and does not have", () => {
     expect(Object.keys(tool().parameters.properties)).toContain("resume");
   });
 
-  it("F30: no background parameter, so the parent turn always waits", async () => {
+  it("F30: background parameter exists, parent turn may return immediately", async () => {
     const { tool } = await setup();
-    expect(Object.keys(tool().parameters.properties)).not.toContain("background");
+    expect(Object.keys(tool().parameters.properties)).toContain("background");
+  });
+});
+
+describe("F30 — background mode", () => {
+  it("returns a jobId immediately and does not block", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+
+    const result = await tool().execute("call-1", { task: "x", background: true }, undefined, undefined, ctx);
+
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      jobId: expect.any(String),
+      status: "accepted",
+    });
+  });
+
+  it("brief-result returns running while the job is in flight", async () => {
+    const { tool } = await setup();
+    let resolveStart: ((value?: unknown) => void) | undefined;
+    mocks.runChild.mockImplementation(async () => {
+      await new Promise((resolve) => {
+        resolveStart = resolve;
+      });
+      return outcome("done");
+    });
+
+    const start = await tool().execute("call-1", { task: "x", background: true }, undefined, undefined, ctx);
+    const jobId = start.structuredContent!.jobId;
+
+    const resultTool = tool("brief-result");
+    const running = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
+    expect(running.structuredContent).toMatchObject({ jobId, status: "running" });
+
+    setTimeout(() => resolveStart!(), 0);
+    // Даём background-промису время на выполнение.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  it("brief-result collects the completed job and drops it from memory", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+
+    const start = await tool().execute("call-1", { task: "x", background: true }, undefined, undefined, ctx);
+    const jobId = start.structuredContent!.jobId;
+
+    // Даём background-промису время на выполнение.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const resultTool = tool("brief-result");
+    const collected = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
+    expect(collected.isError).toBeUndefined();
+    expect(collected.content[0].text).toContain("done");
+
+    // Job is dropped after collection.
+    const again = await resultTool.execute("call-3", { jobId }, undefined, undefined, ctx);
+    expect(again.isError).toBe(true);
+    expect(again.content[0].text).toContain(`unknown job "${jobId}"`);
+  });
+
+  it("brief-result reports a failed job", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async () => {
+      throw new Error("boom");
+    });
+
+    const start = await tool().execute("call-1", { task: "x", background: true }, undefined, undefined, ctx);
+    const jobId = start.structuredContent!.jobId;
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const resultTool = tool("brief-result");
+    const failed = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0].text).toContain("boom");
   });
 });
 

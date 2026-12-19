@@ -11,9 +11,13 @@ All notable changes to `pi-agent-brief` are documented here.
 - `context` parameter (Q68): call-scoped text prepended to the child prompt (task scope,
   check command, known facts). Distinct from `AGENTS.md`, which Pi injects automatically.
 - Background mode (Q69): `brief(background: true)` returns a `jobId` immediately without
-  blocking the parent turn; `brief:result` collects the digest when ready, reports
+  blocking the parent turn; `brief-result` collects the digest when ready, reports
   `running` mid-flight, and drops completed/failed jobs from memory after collection.
   At most 1000 jobs are held in memory.
+
+### Fixed
+- Tool name `brief:result` rejected by some providers (colons not allowed in function
+  names); renamed to `brief-result` (only `a-z`, `A-Z`, `0-9`, `_`, `-` allowed).
 
 ## [0.2.0] — 2026-12-19
 

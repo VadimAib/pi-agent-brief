@@ -75,6 +75,22 @@ export default function briefExtension(pi: ExtensionAPI): void {
   let childSeed: number | undefined;
   const counter = { state: emptyBudget() };
 
+  /** Background jobs: jobId -> outcome. Kept in memory for the lifetime of the extension. */
+  interface BriefJob {
+    status: "running" | "completed" | "failed";
+    result?: BriefDetails;
+    error?: string;
+    steps: BriefOutcome[];
+  }
+  /** Cap on in-memory background jobs to prevent unbounded growth. */
+  const MAX_JOBS = 1000;
+
+  const jobs = new Map<string, BriefJob>();
+
+  function generateJobId(): string {
+    return `brief-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
   const sessionLimits = (): BudgetScope => {
     const maxTokens = numericFlag(pi, MAX_TOKENS_FLAG) ?? DEFAULT_SESSION_BUDGET.maxTokens;
     const maxCostUsd = numericFlag(pi, MAX_COST_FLAG);
@@ -222,6 +238,11 @@ export default function briefExtension(pi: ExtensionAPI): void {
                   description: "True if the step may write; false runs it in parallel with other steps.",
                 }),
               ),
+              skills: Type.Optional(
+                Type.Array(Type.String(), {
+                  description: "Skills for this step only; unioned with agent and call-level skills.",
+                }),
+              ),
             },
             { required: ["task"] },
           ),
@@ -235,6 +256,11 @@ export default function briefExtension(pi: ExtensionAPI): void {
               agent: Type.Optional(Type.String()),
               task: Type.String(),
               label: Type.Optional(Type.String()),
+              skills: Type.Optional(
+                Type.Array(Type.String(), {
+                  description: "Skills for this step only; unioned with agent and call-level skills.",
+                }),
+              ),
             },
             { required: ["task"] },
           ),
@@ -250,6 +276,16 @@ export default function briefExtension(pi: ExtensionAPI): void {
       resume: Type.Optional(
         Type.String({
           description: "Session file from a previous run; reopens it instead of starting fresh.",
+        }),
+      ),
+      context: Type.Optional(
+        Type.String({
+          description: "Call-scoped context prepended to the child prompt: task scope, check command, known facts.",
+        }),
+      ),
+      background: Type.Optional(
+        Type.Boolean({
+          description: "Run in the background: returns a jobId immediately; use brief-result to collect the digest.",
         }),
       ),
     }),
@@ -271,48 +307,112 @@ export default function briefExtension(pi: ExtensionAPI): void {
         };
       }
       const plan = planned.plan;
-
       const skills = discoverSkills(ctx.cwd, getAgentDir());
-      const completed: BriefOutcome[] = [];
-      const deps: DispatchDeps = {
-        cwd: ctx.cwd,
-        sessionLimits: sessionLimits(),
-        counter,
-        maxConcurrent: concurrency(),
-        resolveAgent: (name) => agents.find((agent) => agent.name === name),
-        skillPointers: (agent, callSkills) =>
-          planSkills(skills.skills, agent.skills, callSkills, lastUserPrompt).pointers,
-        createClient: (agent) =>
-          createClient(
-            agent,
-            ctx.cwd,
-            {
-              ...(ctx.model === undefined
-                ? {}
-                : { model: { provider: ctx.model.provider, model: ctx.model.id } }),
-              ...(ctx.thinkingLevel === undefined ? {} : { thinking: ctx.thinkingLevel }),
-            },
-            EXTENSION_ENTRY,
-          ),
-        runChild,
-        onStep: (outcome) => {
-          if (onUpdate === undefined) return;
-          completed.push(outcome);
-          const blocks = completed.map((entry) => formatResult(entry).content);
-          const latest = completed[completed.length - 1]!;
-          const formatted = formatResult(latest);
+
+      /** Build dispatch deps with a custom onStep callback (no duplication between modes). */
+      function makeDeps(onStep: (outcome: BriefOutcome) => void): DispatchDeps {
+        return {
+          cwd: ctx.cwd,
+          sessionLimits: sessionLimits(),
+          counter,
+          maxConcurrent: concurrency(),
+          resolveAgent: (name) => agents.find((agent) => agent.name === name),
+          skillPointers: (agent, callSkills) =>
+            planSkills(skills.skills, agent.skills, callSkills, lastUserPrompt).pointers,
+          createClient: (agent) =>
+            createClient(
+              agent,
+              ctx.cwd,
+              {
+                ...(ctx.model === undefined
+                  ? {}
+                  : { model: { provider: ctx.model.provider, model: ctx.model.id } }),
+                ...(ctx.thinkingLevel === undefined ? {} : { thinking: ctx.thinkingLevel }),
+              },
+              EXTENSION_ENTRY,
+            ),
+          runChild,
+          onStep,
+          now: () => Date.now(),
+        };
+      }
+
+      // Background mode: start the execution as an unawaited promise and return a jobId
+      // immediately. The caller collects the digest later with brief-result (Q69).
+      if (params.background === true) {
+        const jobId = generateJobId();
+        const jobSteps: BriefOutcome[] = [];
+        if (jobs.size >= MAX_JOBS) {
+          const oldest = jobs.keys().next().value;
+          if (oldest !== undefined) jobs.delete(oldest);
+        }
+        jobs.set(jobId, { status: "running", steps: jobSteps });
+
+        const bgDeps = makeDeps((outcome) => {
+          jobSteps.push(outcome);
+          const job = jobs.get(jobId);
+          if (job) job.steps = jobSteps;
+        });
+
+        void (async () => {
           try {
-            onUpdate({
-              content: [{ type: "text", text: blocks.join("\n\n") }],
-              details: { ...formatted.structuredContent, text: latest.text },
-              structuredContent: formatted.structuredContent as unknown as StructuredContent,
-            });
-          } catch {
-            // Progress is observability; a rendering failure must not lose the step's result.
+            const result = await executePlan(plan, bgDeps);
+            if (result.refused !== undefined) {
+              jobs.set(jobId, { status: "failed", error: result.refused, steps: jobSteps });
+              return;
+            }
+            const blocks: string[] = [];
+            const structured: BriefStructured[] = [];
+            for (const outcome of result.outcomes) {
+              const formatted = formatResult(outcome);
+              blocks.push(formatted.content);
+              structured.push(formatted.structuredContent);
+              conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
+              appendRun(pi, {
+                label: outcome.label,
+                status: outcome.status,
+                tokens: outcome.tokens,
+                ...(outcome.cost === undefined ? {} : { cost: outcome.cost }),
+                ...(outcome.sessionFile === undefined ? {} : { sessionFile: outcome.sessionFile }),
+                at: Date.now(),
+              });
+            }
+            appendBudget(pi, counter.state);
+            const lastStructured = structured[structured.length - 1]!;
+            const lastOutcome = result.outcomes[result.outcomes.length - 1]!;
+            const finalStructured: BriefStructured =
+              plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
+            const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
+            jobs.set(jobId, { status: "completed", result: details, steps: jobSteps });
+          } catch (error) {
+            jobs.set(jobId, { status: "failed", error: String(error), steps: jobSteps });
           }
-        },
-        now: () => Date.now(),
-      };
+        })();
+
+        return {
+          content: [{ type: "text", text: `brief: job ${jobId} started (background)` }],
+          details: {},
+          structuredContent: { jobId, status: "accepted" },
+        };
+      }
+
+      const completed: BriefOutcome[] = [];
+      const deps = makeDeps((outcome) => {
+        if (onUpdate === undefined) return;
+        completed.push(outcome);
+        const blocks = completed.map((entry) => formatResult(entry).content);
+        const latest = completed[completed.length - 1]!;
+        const formatted = formatResult(latest);
+        try {
+          onUpdate({
+            content: [{ type: "text", text: blocks.join("\n\n") }],
+            details: { ...formatted.structuredContent, text: latest.text },
+            structuredContent: formatted.structuredContent as unknown as StructuredContent,
+          });
+        } catch {
+          // Progress is observability; a rendering failure must not lose the step's result.
+        }
+      });
 
       const result = await executePlan(plan, deps);
 
@@ -361,6 +461,66 @@ export default function briefExtension(pi: ExtensionAPI): void {
         return agent === undefined ? true : isWriterAgent(agent);
       }),
     renderResult: (result, options, theme) => renderResult(result.details as BriefDetails, options.expanded, theme),
+  });
+
+  /** Collect the result of a background brief job (Q69). */
+  pi.registerTool({
+    name: "brief-result",
+    label: "Brief Result",
+    description:
+      "Return the result of a background brief job started with `brief(background: true)`. " +
+      "While the job runs, returns status \"running\"; when finished, returns the full digest.",
+    parameters: Type.Object({
+      jobId: Type.Optional(Type.String({ description: "Job id returned by a background brief call." })),
+    }),
+    outputSchema: briefOutputSchema,
+
+    async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+      const jobId = typeof params?.jobId === "string" ? params.jobId : undefined;
+      if (jobId === undefined) {
+        return {
+          content: [{ type: "text", text: "brief-result: a jobId is required" }],
+          details: {},
+          isError: true,
+        };
+      }
+
+      const job = jobs.get(jobId);
+      if (job === undefined) {
+        return {
+          content: [{ type: "text", text: `brief-result: unknown job "${jobId}"` }],
+          details: {},
+          isError: true,
+        };
+      }
+
+      if (job.status === "running") {
+        return {
+          content: [{ type: "text", text: `brief: job ${jobId} is still running` }],
+          details: {},
+          structuredContent: { jobId, status: "running" } as unknown as StructuredContent,
+        };
+      }
+
+      // Completed or failed: hand back the result and drop the job from memory.
+      jobs.delete(jobId);
+
+      if (job.status === "failed") {
+        return {
+          content: [{ type: "text", text: `brief: job ${jobId} failed: ${job.error ?? "unknown error"}` }],
+          details: {},
+          isError: true,
+          structuredContent: { jobId, status: "failed", error: job.error ?? "unknown error" } as unknown as StructuredContent,
+        };
+      }
+
+      const result = job.result!;
+      return {
+        content: [{ type: "text", text: result.text ?? "" }],
+        details: result,
+        structuredContent: result as unknown as StructuredContent,
+      };
+    },
   });
 }
 

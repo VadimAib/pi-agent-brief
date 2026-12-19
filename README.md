@@ -100,9 +100,9 @@ brief({
   session budget stays shared, so a resume cannot bypass the ceiling; the per-call budget
   is new.
 - `background: true` runs the call in the background: `brief` returns a `jobId` immediately
-  without waiting, and `brief:result` collects the digest when ready. Use it for long
+  without waiting, and `brief-result` collects the digest when ready. Use it for long
   exploration or review work that should not block the parent turn. While the job runs,
-  `brief:result` reports `status: "running"`; when finished it returns the full digest
+  `brief-result` reports `status: "running"`; when finished it returns the full digest
   envelope. A failed job reports its error. Completed and failed jobs are dropped from
   memory after collection, and at most 1000 jobs are held (the oldest is evicted).
 
