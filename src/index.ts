@@ -16,7 +16,6 @@
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
-  RpcClient,
   getAgentDir,
   type ExtensionAPI,
   type ExtensionContext,
@@ -35,11 +34,9 @@ import { appendBudget, appendChildUsage, appendRun, restoreBudget } from "./reco
 import { briefOutputSchema, formatResult, type BriefOutcome } from "./result.ts";
 import {
   RULES_ENV,
-  buildArgs,
+  createClient,
   readRulesFile,
   runChild,
-  writeRulesFile,
-  type ChildClient,
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
 import { executePlan, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps } from "./tool.ts";
@@ -266,7 +263,18 @@ export default function briefExtension(pi: ExtensionAPI): void {
         resolveAgent: (name) => agents.find((agent) => agent.name === name),
         skillPointers: (agent, callSkills) =>
           planSkills(skills.skills, agent.skills, callSkills, lastUserPrompt).pointers,
-        createClient: (agent) => createClient(agent, ctx.cwd),
+        createClient: (agent) =>
+          createClient(
+            agent,
+            ctx.cwd,
+            {
+              ...(ctx.model === undefined
+                ? {}
+                : { model: { provider: ctx.model.provider, model: ctx.model.id } }),
+              ...(ctx.thinkingLevel === undefined ? {} : { thinking: ctx.thinkingLevel }),
+            },
+            EXTENSION_ENTRY,
+          ),
         runChild,
         now: () => Date.now(),
       };
@@ -309,47 +317,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
     renderCall: (args, theme) => renderCall(args, theme),
     renderResult: (result, options, theme) => renderResult(result.details as BriefDetails, options.expanded, theme),
   });
-}
-
-/**
- * Build a child client. The rules file is written here, so the child reads exactly the
- * rules this call was authorised with, and cleaned up when the child stops.
- *
- * `--extension` points at this package's entry, so the child enforces the rules whether or
- * not the package is installed globally.
- */
-function createClient(agent: AgentConfig, cwd: string): ChildClient {
-  const handoff = writeRulesFile(agent.permissions ?? [], cwd);
-  const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
-    ...handoff.env,
-  };
-  if (agent.temperature !== undefined) env.PI_AGENT_BRIEF_TEMPERATURE = String(agent.temperature);
-  if (agent.seed !== undefined) env.PI_AGENT_BRIEF_SEED = String(agent.seed);
-  const client = new RpcClient({
-    cwd,
-    env,
-    ...(agent.model === undefined ? {} : splitModel(agent.model)),
-    args: buildArgs(agent, EXTENSION_ENTRY),
-  });
-
-  const stop = client.stop.bind(client);
-  client.stop = async () => {
-    try {
-      await stop();
-    } finally {
-      handoff.cleanup();
-    }
-  };
-
-  return client as unknown as ChildClient;
-}
-
-/** `provider/modelId` only — fuzzy resolution is out (Q25). */
-function splitModel(model: string): { provider: string; model: string } {
-  const slash = model.indexOf("/");
-  if (slash <= 0) return { provider: "", model };
-  return { provider: model.slice(0, slash), model: model.slice(slash + 1) };
 }
 
 /** Re-exported for the entry stub and for tests that need the flag names. */

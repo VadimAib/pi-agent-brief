@@ -18,8 +18,10 @@
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { AgentConfig } from "./agents.ts";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { RpcClient } from "@earendil-works/pi-coding-agent";
+import type { AgentConfig, ThinkingLevel } from "./agents.ts";
 import { emptyBudget, recordUsage, type BudgetScope, type BudgetState, type UsageLike } from "./budget.ts";
 import { parsePermissionRules, type PermissionRule } from "./permissions.ts";
 import type { BriefStatus } from "./result.ts";
@@ -27,6 +29,29 @@ import type { BriefStatus } from "./result.ts";
 export const RULES_ENV = "PI_AGENT_BRIEF_RULES";
 export const RULES_FILE = "rules.json";
 export const RULES_VERSION = 1;
+
+/**
+ * Absolute path to the host CLI entry, so a child spawned from any cwd can start.
+ *
+ * `RpcClient` defaults `cliPath` to the relative string `"dist/cli.js"`, which resolves
+ * against the child's cwd. A parent started from a project directory therefore spawns
+ * `node <project>/dist/cli.js` and dies with `MODULE_NOT_FOUND` (found by the real-Pi
+ * smoke run, Q55). Resolve the package's declared `bin.pi` from the installed package
+ * instead, and return `undefined` rather than guessing when the layout is unknown.
+ */
+export function resolveHostCliPath(): string | undefined {
+  try {
+    const entry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+    const root = dirname(dirname(entry));
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf-8")) as {
+      bin?: string | Record<string, string>;
+    };
+    const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.pi;
+    return bin === undefined ? undefined : join(root, bin);
+  } catch {
+    return undefined;
+  }
+}
 
 /** Sent as a follow-up at the turn boundary when the soft limit fires (Q34). */
 export const WRAP_UP_MESSAGE =
@@ -122,6 +147,45 @@ export interface ChildStats {
 }
 
 /**
+ * Split `provider/modelId`. Fuzzy resolution is out (Q25): a model string without a
+ * provider keeps an empty provider and lets the host resolve it.
+ */
+export function splitModel(model: string): { provider: string; model: string } {
+  const slash = model.indexOf("/");
+  if (slash <= 0) return { provider: "", model };
+  return { provider: model.slice(0, slash), model: model.slice(slash + 1) };
+}
+
+/** What the parent session offers a child that does not set its own value. */
+export interface ParentDefaults {
+  model?: { provider: string; model: string };
+  thinking?: ThinkingLevel;
+}
+
+/**
+ * The model a child runs on: its own `model` field, else the parent's model.
+ *
+ * The official example inherits the dispatching session's model, and a shipped agent
+ * carries no `model` field, so without inheritance `brief` runs on whatever the child's
+ * default settings happen to be - which can be a different model or an invalid one.
+ */
+export function resolveChildModel(
+  agent: AgentConfig,
+  parent: ParentDefaults,
+): { provider: string; model: string } | undefined {
+  if (agent.model !== undefined) return splitModel(agent.model);
+  return parent.model;
+}
+
+/** The thinking level a child runs on: its own `thinking` field, else the parent's. */
+export function resolveChildThinking(
+  agent: AgentConfig,
+  parent: ParentDefaults,
+): ThinkingLevel | undefined {
+  return agent.thinking ?? parent.thinking;
+}
+
+/**
  * The coarse level of enforcement (Q17): filter the tool list before the child starts.
  *
  * `extensionPath` makes the child load *this* extension explicitly. Without it the child
@@ -131,10 +195,15 @@ export interface ChildStats {
  *
  * `--no-session` is deliberately absent — see Q42.
  */
-export function buildArgs(agent: AgentConfig, extensionPath?: string): string[] {
+export function buildArgs(
+  agent: AgentConfig,
+  extensionPath?: string,
+  thinking: ThinkingLevel | undefined = agent.thinking,
+): string[] {
   const args: string[] = [];
 
   if (extensionPath !== undefined) args.push("--extension", extensionPath);
+  if (thinking !== undefined) args.push("--thinking", thinking);
   if (agent.tools !== undefined) {
     if (agent.tools.length === 0) args.push("--no-tools");
     else args.push("--tools", agent.tools.join(","));
@@ -148,6 +217,50 @@ export function buildArgs(agent: AgentConfig, extensionPath?: string): string[] 
   }
 
   return args;
+}
+
+/**
+ * Build a child client. The rules file is written here, so the child reads exactly the
+ * rules this call was authorised with, and cleaned up when the child stops.
+ *
+ * `extensionPath` points at this package's entry, so the child enforces the rules whether
+ * or not the package is installed globally. This is the only place that constructs an
+ * `RpcClient`; `index.ts` wires it in and `runChild` drives it.
+ */
+export function createClient(
+  agent: AgentConfig,
+  cwd: string,
+  parent: ParentDefaults = {},
+  extensionPath?: string,
+): ChildClient {
+  const handoff = writeRulesFile(agent.permissions ?? [], cwd);
+  const cliPath = resolveHostCliPath();
+  const model = resolveChildModel(agent, parent);
+  const thinking = resolveChildThinking(agent, parent);
+  const env: Record<string, string> = {
+    ...(process.env as Record<string, string>),
+    ...handoff.env,
+  };
+  if (agent.temperature !== undefined) env.PI_AGENT_BRIEF_TEMPERATURE = String(agent.temperature);
+  if (agent.seed !== undefined) env.PI_AGENT_BRIEF_SEED = String(agent.seed);
+  const client = new RpcClient({
+    cwd,
+    env,
+    ...(cliPath === undefined ? {} : { cliPath }),
+    ...(model === undefined ? {} : model),
+    args: buildArgs(agent, extensionPath, thinking),
+  });
+
+  const stop = client.stop.bind(client);
+  client.stop = async () => {
+    try {
+      await stop();
+    } finally {
+      handoff.cleanup();
+    }
+  };
+
+  return client as unknown as ChildClient;
 }
 
 /** Skill pointers go first, so the child reads the checklist before it reads the task. */

@@ -22,12 +22,11 @@ import {
   type BudgetState,
 } from "./budget.ts";
 import type { BriefOutcome } from "./result.ts";
-import {
-  runChild,
-  type ChildClient,
-  type RunOutcome,
-  type RunRequest,
-  type SessionCounter,
+import type {
+  ChildClient,
+  RunOutcome,
+  RunRequest,
+  SessionCounter,
 } from "./runner.ts";
 
 export type BriefMode = "single" | "tasks" | "chain";

@@ -168,7 +168,7 @@ describe("parseAgentFile", () => {
       "---\ndescription: d\nthinking: extreme\n---\nbody\n",
       "global",
     );
-    expect(result).toEqual({ error: '"thinking" must be one of off, minimal, low, medium, high, xhigh' });
+    expect(result).toEqual({ error: '"thinking" must be one of off, minimal, low, medium, high, xhigh, max' });
   });
 
   it("rejects an out-of-range temperature", () => {

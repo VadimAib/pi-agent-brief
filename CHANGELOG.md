@@ -2,17 +2,30 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
-## [0.0.0] — 2026-12-19
+## [0.1.0] — 2026-12-19
 
-Initial release. One tool, `brief`, with modes `single` (`task`), `tasks[]` and `chain[]`.
+First release. One tool, `brief`, with modes `single` (`task`), `tasks[]` and `chain[]`.
+
+### Release notes
+- Version `0.1.0`, not `1.0.0`: the contract is frozen and covered by 248 unit tests and 16 harness scenarios, and the real child spawn is now verified (two manual runs, `status=ok`, 2 229 and 2 219 tokens, `$0.0000` on a free model). `1.0.0` follows the next release.
+- Child CLI path is resolved from the installed host package, so a child spawns from any working directory instead of failing with `MODULE_NOT_FOUND`.
+- A child inherits the parent session's model and thinking level when the agent sets neither; `thinking` now reaches the child as `--thinking`, and `max` is an accepted level.
+- Peer dependencies are pinned to `>=1.10.0 <2` (`typebox >=1.3.27 <2`), so a host major bump fails loudly instead of breaking silently.
+- `SECURITY.md` states the threat model and the trust boundary; `CONTRIBUTING.md` carries the layer map and the test policy.
+- CI runs typecheck, the unit suite and the harness on Node 22 and 26.
 
 ### Features
 - `brief` tool: delegate a task to an isolated Pi session and get a bounded digest back
-- Three modes, exactly one per call: `task`, `tasks` (up to 8 steps, 4 concurrent), `chain` (sequential, each sees the previous output)
+- Three modes, exactly one per call: `task`, `tasks` (up to 8 steps, 4 concurrent by default, `brief-max-concurrent` up to 8), `chain` (sequential, each sees the previous output)
+- Three package-bundled agents (`scout`, `worker`, `reviewer`) discovered as the lowest-precedence source; project and global agents shadow same-named shipped ones
+- `/implement-and-review` prompt template and `review-checklist` skill shipped and handed to the host via `resources_discover`
+- `temperature`/`seed` frontmatter forced on the child's provider payload via `before_provider_request`
+- Writer serialization in `tasks[]`: steps that can write are serialized, read-only steps keep full concurrency
 - Per-call and per-session budget ceilings; tokens always enforced, USD enforced only when the provider reports cost
 - Inclusive ceiling with one grace turn: `wrap-up` on the crossing turn, `abort` one turn later
 - Session budget exhaustion refuses to start, naming the figure and the flag (`brief-max-tokens`, `brief-max-cost-usd`)
 - Permission rules in agent frontmatter: last-match-wins, `realpath`-canonicalized paths, hand-rolled glob matcher (`*`, `**`, `?`), no match means allow, `effect: ask` is a load error
+- Quote-aware command patterns: `git *` matches `git commit -m "fix; typo"` but not `git push; evil` or `git push && rm`
 - Skills: `true` (native loader hints), `[name]` (arm by name, injects a read line), `false` (disabled); per-call list unions with agent defaults; manual skills require a user mention
 - `/agents` command lists available agents; in-memory conversation retention (last 20 runs)
 - `outputSchema` on the tool so codemode scripts can branch on `status`
@@ -29,7 +42,7 @@ Initial release. One tool, `brief`, with modes `single` (`task`), `tasks[]` and 
 Background mode, widget, `steer`, workflow engine, fan-out over a list, iterate-until-criterion, worktree management, nested delegation, model fallback chains, benchmark-informed model selection, `resume` viewer.
 
 ### Notes
-- `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree ships code, `README.md`, `CHANGELOG.md` and `LICENSE` only.
-- No agent definitions ship yet: `brief` fails with `unknown agent "worker"` until agents exist in `.pi/agents/` or the global agent directory.
+- `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md`, `CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md` and `LICENSE` only.
+- The three shipped agents are the baseline: `brief` works out of the box, and project or global agents shadow same-named shipped ones.
 
-*Last updated: 2026-12-19, version 0.0.0.*
+*Last updated: 2026-12-19, version 0.1.0.*

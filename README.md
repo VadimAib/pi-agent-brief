@@ -6,7 +6,7 @@ Brief an isolated agent, get a bounded digest back — with a hard cost ceiling.
 a bounded, costed result. It exposes **one tool, `brief`**, with three modes:
 
 - `task` — one child session runs one task
-- `tasks` — up to 8 independent tasks, four at a time
+- `tasks` — up to 8 independent tasks, four at a time by default
 - `chain` — sequential steps; each sees the previous step's output
 
 It competes on one axis only: **cost and predictability**. Every run has a ceiling it
@@ -22,13 +22,17 @@ npm install        # once
 pi -e ./index.ts   # loads the extension in a throwaway session
 ```
 
+Once published: `pi install npm:pi-agent-brief`. Until then, load the checkout directly
+with `pi -e ./index.ts`.
+
 The extension registers the `brief` tool and the `/agents` command. Two flags control the
-session budget:
+session budget; a third sets how many children run at once:
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `--brief-max-tokens` | Per-session token ceiling | `1000000` |
 | `--brief-max-cost-usd` | Per-session USD ceiling, enforced only when the provider reports cost | none |
+| `--brief-max-concurrent` | Concurrent children in `tasks[]`, clamped to the 8-step ceiling | `4` |
 
 Example:
 
@@ -63,11 +67,15 @@ brief({
   agents — `scout` (read-only exploration), `worker` (general-purpose default) and
   `reviewer` (read-only review, armed with the `review-checklist` skill). Your own agents
   live in `.pi/agents/<name>.md` in the project, or in the global agent directory, and
-  shadow a same-named shipped agent. List them with `/agents`.
-- `tasks` accepts up to 8 steps; `chain` accepts up to 8 steps. Four run concurrently —
-  except that steps whose agent can write (`write`, `edit`, `bash`, or no tool
-  restriction at all) are serialized among themselves, so two children never write to one
-  tree at once. Read-only steps keep full concurrency.
+  shadow a same-named shipped agent. List them with `/agents`. A child inherits the
+  parent session's model and thinking level when the agent does not set `model` or
+  `thinking`; a shipped agent sets neither, so it runs on the model you are already
+  using.
+- `tasks` accepts up to 8 steps; `chain` accepts up to 8 steps. Four run concurrently by
+  default (`--brief-max-concurrent`, clamped to 8) — except that steps whose agent can
+  write (`write`, `edit`, `bash`, or no tool restriction at all) are serialized among
+  themselves, so two children never write to one tree at once. Read-only steps keep full
+  concurrency.
 - `skills` arms skills for the call: `skills: true` uses Pi's native loader (hints only),
   `skills: [name]` injects "read `<path>` before starting" for each named skill, and
   `skills: false` disables skills entirely. A per-call list unions with the agent's own
@@ -115,8 +123,8 @@ are a load error, never ignored.
 | `description` | Required. What the agent is for. |
 | `tools` | Tool allowlist for the child. `none` or empty means no tools. |
 | `disallowed_tools` | Tools removed from the inherited set. |
-| `model` | Exact `provider/modelId`; fuzzy resolution is out. |
-| `thinking` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh`. |
+| `model` | Exact `provider/modelId`; fuzzy resolution is out. Omitted: inherits the parent session's model. |
+| `thinking` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`. |
 | `prompt_mode` | `replace` (default) or `append` the system prompt. |
 | `extensions` | `true` (default) inherits MCP/extension tools; `false` or a list. |
 | `skills` | `true` (hints), `[name]` (arm, injects a read line) or `false`. |
@@ -129,9 +137,9 @@ are a load error, never ignored.
 
 ## Shipped resources
 
-The package ships three agents and one prompt template; the host discovers the package's
-`prompts/` and `skills/` directories through `resources_discover`, so nothing has to be
-copied into `.pi/` first.
+The package ships three agents, one prompt template and one skill; the host discovers the
+package's `prompts/` and `skills/` directories through `resources_discover`, so nothing has
+to be copied into `.pi/` first.
 
 - **Agents** — `scout` (read-only exploration), `worker` (general-purpose, no domain: the
   role goes in the task), `reviewer` (read-only review, armed with the
@@ -226,14 +234,15 @@ Defined in `src/permissions.ts`, not borrowed from a library:
 
 Background mode, widget, `steer`, workflow engine, fan-out over a list, iterate-until
 criterion, worktree management, nested delegation, model fallback chains, benchmark-informed
-model selection, and a `resume` viewer. Integration testing against a real Pi is deferred.
-`temperature`/`seed` are forced on the request, but whether a given provider honours them
-is outside this extension's control.
+model selection, and a `resume` viewer. Automated integration testing against a real Pi is
+deferred; one manual smoke run is recorded in the changelog. `temperature`/`seed` are forced
+on the request, but whether a given provider honours them is outside this extension's
+control.
 
 `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree
 ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md`,
-`CHANGELOG.md` and `LICENSE` only.
+`CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md` and `LICENSE` only.
 
 ---
 
-*Last updated: 2026-12-19, version 0.0.0.*
+*Last updated: 2026-12-19, version 0.1.0.*

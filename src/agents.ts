@@ -25,7 +25,7 @@ export type { PermissionEffect, PermissionRule } from "./permissions.ts";
 
 export type PromptMode = "replace" | "append";
 
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type InheritField = true | string[] | false;
 
@@ -96,6 +96,7 @@ const THINKING_LEVELS: readonly ThinkingLevel[] = [
   "medium",
   "high",
   "xhigh",
+  "max",
 ];
 
 /** Byte-order comparison. Locale-independent, so the same tree sorts the same everywhere. */

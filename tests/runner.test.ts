@@ -6,7 +6,7 @@
 
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
 import { emptyBudget, type BudgetScope } from "../src/budget.ts";
@@ -18,7 +18,11 @@ import {
   buildArgs,
   composePrompt,
   readRulesFile,
+  resolveChildModel,
+  resolveChildThinking,
+  resolveHostCliPath,
   runChild,
+  splitModel,
   writeRulesFile,
   type ChildClient,
   type ChildStats,
@@ -165,6 +169,68 @@ describe("buildArgs", () => {
   it("omits the prompt flags for an empty system prompt", () => {
     expect(buildArgs(agent({ systemPrompt: "" }))).toEqual([]);
   });
+
+  it("passes the agent's thinking level", () => {
+    const args = buildArgs(agent({ thinking: "high", systemPrompt: "" }));
+    expect(args).toEqual(["--thinking", "high"]);
+  });
+
+  it("passes an inherited thinking level when the agent sets none", () => {
+    const args = buildArgs(agent({ systemPrompt: "" }), undefined, "max");
+    expect(args).toEqual(["--thinking", "max"]);
+  });
+
+  it("omits --thinking when neither the agent nor the parent sets one", () => {
+    expect(buildArgs(agent())).not.toContain("--thinking");
+  });
+});
+
+describe("splitModel", () => {
+  it("splits provider from model id", () => {
+    expect(splitModel("anthropic/claude-sonnet-4")).toEqual({
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+    });
+  });
+
+  it("keeps an empty provider when there is no slash", () => {
+    expect(splitModel("claude-sonnet-4")).toEqual({ provider: "", model: "claude-sonnet-4" });
+  });
+
+  it("splits on the first slash only, so a model id may contain one", () => {
+    expect(splitModel("openrouter/meta/llama")).toEqual({
+      provider: "openrouter",
+      model: "meta/llama",
+    });
+  });
+});
+
+describe("resolveChildModel / resolveChildThinking", () => {
+  const parent = { model: { provider: "p", model: "m" }, thinking: "high" as const };
+
+  it("prefers the agent's own model", () => {
+    expect(resolveChildModel(agent({ model: "a/b" }), parent)).toEqual({ provider: "a", model: "b" });
+  });
+
+  it("inherits the parent's model when the agent sets none", () => {
+    expect(resolveChildModel(agent(), parent)).toEqual({ provider: "p", model: "m" });
+  });
+
+  it("returns undefined when neither sets a model", () => {
+    expect(resolveChildModel(agent(), {})).toBeUndefined();
+  });
+
+  it("prefers the agent's own thinking level", () => {
+    expect(resolveChildThinking(agent({ thinking: "low" }), parent)).toBe("low");
+  });
+
+  it("inherits the parent's thinking level when the agent sets none", () => {
+    expect(resolveChildThinking(agent(), parent)).toBe("high");
+  });
+
+  it("returns undefined when neither sets a thinking level", () => {
+    expect(resolveChildThinking(agent(), {})).toBeUndefined();
+  });
 });
 
 describe("composePrompt", () => {
@@ -253,6 +319,21 @@ describe("writeRulesFile / readRulesFile", () => {
       rules: [],
     });
     handoff.cleanup();
+  });
+});
+
+describe("resolveHostCliPath", () => {
+  it("returns an absolute path to an existing CLI entry", () => {
+    const path = resolveHostCliPath();
+    expect(path).toBeDefined();
+    expect(isAbsolute(path!)).toBe(true);
+    expect(readFileSync(path!, "utf-8").length).toBeGreaterThan(0);
+  });
+
+  it("points at the host package's declared bin, not a cwd-relative guess", () => {
+    const path = resolveHostCliPath()!;
+    expect(path).toContain("@earendil-works");
+    expect(path.endsWith("cli.js")).toBe(true);
   });
 });
 
