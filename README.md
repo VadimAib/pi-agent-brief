@@ -84,7 +84,13 @@ brief({
   `skills: [name]` injects "read `<path>` before starting" for each named skill, and
   `skills: false` disables skills entirely. A per-call list unions with the agent's own
   list. A manual skill (one the author marked `disable-model-invocation: true`) is armed
-  only when the user's message names it.
+  only when the user's message names it. A `tasks[]`/`chain[]` step may carry its own
+  `skills: [name]` list; the effective set for the step is the union of agent, call-level
+  and step-level skills. So three agents can each bring their own skill in a single
+  `tasks[]` call instead of needing three separate calls or three agent files.
+- `context` is a call-scoped block prepended to the child prompt: task scope, check
+  command, known facts. It does not duplicate `AGENTS.md`, which Pi injects as repository
+  context automatically.
 - `maxTokens` and `maxCostUsd` set a per-call ceiling; they layer over the agent's
   `.md` values over the global constant (call > agent > global).
 - `timeoutMs` is a wall-clock checkpoint. When it fires, the child is asked to wrap up and
@@ -93,6 +99,12 @@ brief({
   fresh. It is valid only with `task`: one session path cannot describe N children. The
   session budget stays shared, so a resume cannot bypass the ceiling; the per-call budget
   is new.
+- `background: true` runs the call in the background: `brief` returns a `jobId` immediately
+  without waiting, and `brief:result` collects the digest when ready. Use it for long
+  exploration or review work that should not block the parent turn. While the job runs,
+  `brief:result` reports `status: "running"`; when finished it returns the full digest
+  envelope. A failed job reports its error. Completed and failed jobs are dropped from
+  memory after collection, and at most 1000 jobs are held (the oldest is evicted).
 
 ### What a run returns
 
@@ -244,12 +256,11 @@ Defined in `src/permissions.ts`, not borrowed from a library:
 
 ## What's not in v1
 
-Background mode, widget, `steer`, workflow engine, fan-out over a list, iterate-until
-criterion, worktree management, nested delegation, model fallback chains, benchmark-informed
-model selection, and a `resume` viewer. Automated integration testing against a real Pi is
-deferred; one manual smoke run is recorded in the changelog. `temperature`/`seed` are forced
-on the request, but whether a given provider honours them is outside this extension's
-control.
+Widget, `steer`, workflow engine, fan-out over a list, iterate-until criterion, worktree
+management, nested delegation, model fallback chains, benchmark-informed model selection,
+and a `resume` viewer. Automated integration testing against a real Pi is deferred; one
+manual smoke run is recorded in the changelog. `temperature`/`seed` are forced on the
+request, but whether a given provider honours them is outside this extension's control.
 
 `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree
 ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md`,
@@ -257,4 +268,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-19, version 0.2.0.*
+*Last updated: 2026-12-19, version 0.2.1.*

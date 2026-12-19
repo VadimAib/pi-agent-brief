@@ -2,6 +2,19 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.2.1] — 2026-12-19
+
+### Added
+- Per-step `skills` (Q67): a `tasks[]`/`chain[]` step may carry its own `skills: [name]` list;
+  the effective set is the union of agent, call-level and step-level skills, computed through
+  `planSkills`. Manual skills still require a user mention (Q14).
+- `context` parameter (Q68): call-scoped text prepended to the child prompt (task scope,
+  check command, known facts). Distinct from `AGENTS.md`, which Pi injects automatically.
+- Background mode (Q69): `brief(background: true)` returns a `jobId` immediately without
+  blocking the parent turn; `brief:result` collects the digest when ready, reports
+  `running` mid-flight, and drops completed/failed jobs from memory after collection.
+  At most 1000 jobs are held in memory.
+
 ## [0.2.0] — 2026-12-19
 
 ### Added
