@@ -400,6 +400,59 @@ scenario("writes: false restores concurrency (Q62)", async () => {
   assert(tracker.peak > 1, `writes: false did not restore concurrency: peak ${tracker.peak}`);
 });
 
+scenario("per-step skills (Q67)", async () => {
+  // A step-level `skills` list is unioned with the call-level list and passed to
+  // `skillPointers`. Steps run concurrently, so we record every call.
+  const calls = [];
+  const h = deps({
+    agents: [agent("worker")],
+    skillPointers: (_agent, skills) => {
+      calls.push(skills);
+      return [];
+    },
+  });
+  const planned = planBrief({
+    tasks: [
+      { agent: "worker", task: "a", label: "a", skills: ["step-skill"] },
+      { agent: "worker", task: "b", label: "b" },
+    ],
+    skills: ["call-skill"],
+  });
+  assert("plan" in planned, "planBrief rejected a valid tasks call with per-step skills");
+
+  await executePlan(planned.plan, h);
+  const unioned = calls.find((entry) => entry != null && entry.includes("step-skill"));
+  equal(JSON.stringify(unioned), JSON.stringify(["call-skill", "step-skill"]), "call + step skills unioned");
+
+  // A second step without its own skills gets only the call-level list.
+  calls.length = 0;
+  const planned2 = planBrief({
+    tasks: [{ agent: "worker", task: "c", label: "c" }],
+    skills: ["call-skill"],
+  });
+  assert("plan" in planned2, "planBrief rejected a valid tasks call");
+  await executePlan(planned2.plan, h);
+  equal(JSON.stringify(calls[0]), JSON.stringify(["call-skill"]), "only call-level skills when step sets none");
+});
+
+scenario("context reaches child (Q68)", async () => {
+  // Call-scoped context is prepended to the child prompt before skill pointers and task.
+  const { client, state } = fakeClient({ text: "digest" });
+  const planned = planBrief({
+    task: "do it",
+    context: "scope: auth\ncheck: git log",
+    skills: ["review"],
+  });
+  assert("plan" in planned, "planBrief rejected a valid call with context");
+
+  const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
+  equal(result.outcomes[0].status, "ok", "status");
+  const prompt = state.prompts[0];
+  includes(prompt, "scope: auth", "context present");
+  includes(prompt, "check: git log", "context present");
+  includes(prompt, "do it", "task present");
+});
+
 scenario("progress callback (Q63)", async () => {
   // Each completed step is reported before the call returns.
   const seen = [];

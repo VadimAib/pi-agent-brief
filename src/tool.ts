@@ -60,6 +60,8 @@ export interface BriefStep {
   label: string;
   /** Explicit writer override; absent means "infer from the agent" (Q62). */
   writes?: boolean;
+  /** Skills for this step only; unioned with agent and call-level skills (Q67). */
+  skills?: string[];
 }
 
 /** True when this step must wait for other writers: an explicit `writes` wins over the agent (Q62). */
@@ -76,6 +78,9 @@ export interface BriefPlan {
   timeoutMs?: number;
   /** Session file from a previous run; reopens it instead of starting fresh (Q65). */
   resume?: string;
+  /** Call-scoped context prepended to the child prompt (Q68): task scope, check command,
+   *  known facts. Distinct from AGENTS.md, which Pi injects as repository context. */
+  context?: string;
 }
 
 function nonEmpty(value: unknown): string | undefined {
@@ -118,7 +123,32 @@ function parseStep(
     return { error: `${where}.writes must be a boolean` };
   }
 
-  return { step: { agent, task, label, ...(writesRaw === undefined ? {} : { writes: writesRaw }) } };
+  const skillsRaw = entry.skills;
+  let skills: string[] | undefined;
+  if (skillsRaw !== undefined) {
+    if (!Array.isArray(skillsRaw)) {
+      return { error: `${where}.skills must be an array of skill names` };
+    }
+    const parsed: string[] = [];
+    for (const [index, entry] of skillsRaw.entries()) {
+      const name = nonEmpty(entry);
+      if (name === undefined) {
+        return { error: `${where}.skills[${index}] must be a non-empty string` };
+      }
+      parsed.push(name);
+    }
+    skills = parsed;
+  }
+
+  return {
+    step: {
+      agent,
+      task,
+      label,
+      ...(writesRaw === undefined ? {} : { writes: writesRaw }),
+      ...(skills === undefined ? {} : { skills }),
+    },
+  };
 }
 
 function parseSteps(
@@ -226,6 +256,12 @@ export function planBrief(
       return { error: '"resume" is only valid with "task", not with "tasks" or "chain"' };
     }
     plan.resume = resume;
+  }
+
+  if (args.context !== undefined) {
+    const context = nonEmpty(args.context);
+    if (context === undefined) return { error: '"context" must be a non-empty string' };
+    plan.context = context;
   }
 
   return { plan };
@@ -342,8 +378,14 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
         counter: deps.counter,
         ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
         ...(plan.resume === undefined ? {} : { resume: plan.resume }),
+        ...(plan.context === undefined ? {} : { context: plan.context }),
         client: deps.createClient(agent),
-        skillPointers: deps.skillPointers(agent, plan.skills),
+        // Effective skills for this step: union of call-level and step-level (agent-level
+        // is unioned inside planSkills via deps.skillPointers) (Q67).
+        skillPointers: deps.skillPointers(
+          agent,
+          step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills),
+        ),
       });
     };
 
@@ -390,6 +432,12 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
     outcomes.push(result);
   }
   return { outcomes };
+}
+
+/** Union of two optional string arrays, deduped. Returns `undefined` when both are absent. */
+function unionStringArrays(a: string[] | undefined, b: string[] | undefined): string[] | undefined {
+  if (a === undefined && b === undefined) return undefined;
+  return [...new Set([...(a ?? []), ...(b ?? [])])];
 }
 
 /** Re-exported so `index.ts` does not need to know which module owns the accumulator. */

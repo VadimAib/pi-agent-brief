@@ -391,6 +391,28 @@ describe("executePlan: progress and resume (Q63, Q65)", () => {
   });
 });
 
+describe("planBrief: context (Q68)", () => {
+  it("accepts a non-empty context string", () => {
+    const planned = planBrief({ task: "a", context: "scope: auth" });
+    expect("plan" in planned && planned.plan.context).toBe("scope: auth");
+  });
+
+  it("rejects an empty context", () => {
+    const rejected = planBrief({ task: "a", context: "  " });
+    expect("error" in rejected && rejected.error).toBe('"context" must be a non-empty string');
+  });
+
+  it("accepts context with tasks[]", () => {
+    const planned = planBrief({ tasks: [{ task: "a" }], context: "scope: auth" });
+    expect("plan" in planned && planned.plan.context).toBe("scope: auth");
+  });
+
+  it("accepts context with chain[]", () => {
+    const planned = planBrief({ chain: [{ task: "a" }], context: "scope: auth" });
+    expect("plan" in planned && planned.plan.context).toBe("scope: auth");
+  });
+});
+
 describe("planBrief: resume is single-mode only (Q65)", () => {
   it("rejects resume with tasks[] and chain[]", () => {
     const tasks = planBrief({ tasks: [{ task: "a" }], resume: "/s.jsonl" });
@@ -410,6 +432,89 @@ describe("planBrief: writes is tasks-only (Q62)", () => {
     expect("error" in rejected && rejected.error).toBe(
       '"writes" is only valid in "tasks"; "chain" is sequential',
     );
+  });
+});
+
+describe("planBrief: per-step skills (Q67)", () => {
+  it("accepts skills on a tasks step", () => {
+    const planned = planBrief({ tasks: [{ task: "a", skills: ["review"] }] });
+    expect("plan" in planned && planned.plan.steps[0]!.skills).toEqual(["review"]);
+  });
+
+  it("accepts skills on a chain step", () => {
+    const planned = planBrief({ chain: [{ task: "a", skills: ["doc"] }] });
+    expect("plan" in planned && planned.plan.steps[0]!.skills).toEqual(["doc"]);
+  });
+
+  it("rejects a non-array skills on a step", () => {
+    const rejected = planBrief({ tasks: [{ task: "a", skills: "review" }] });
+    expect("error" in rejected && rejected.error).toBe("tasks[0].skills must be an array of skill names");
+  });
+
+  it("rejects an empty string in step skills", () => {
+    const rejected = planBrief({ tasks: [{ task: "a", skills: [""] }] });
+    expect("error" in rejected && rejected.error).toBe("tasks[0].skills[0] must be a non-empty string");
+  });
+
+  it("rejects a non-object entry with skills", () => {
+    const rejected = planBrief({ tasks: [{ task: "a", skills: ["x"] }, "not an object"] });
+    expect("error" in rejected && rejected.error).toBe("tasks[1] must be an object");
+  });
+});
+
+describe("executePlan: per-step skills (Q67)", () => {
+  it("passes step-level skills to the child via skillPointers", async () => {
+    const receivedSkillsCalls: (readonly string[] | undefined)[] = [];
+    const h = harness([agent("worker")]);
+    h.deps.skillPointers = (_agent, skills) => {
+      receivedSkillsCalls.push(skills);
+      return [];
+    };
+    await executePlan(
+      {
+        mode: "tasks",
+        steps: [
+          { agent: "worker", task: "a", label: "a", skills: ["review"] },
+          { agent: "worker", task: "b", label: "b" },
+        ],
+      },
+      h.deps,
+    );
+    expect(receivedSkillsCalls[0]).toEqual(["review"]);
+  });
+
+  it("unions call-level and step-level skills", async () => {
+    const receivedSkillsCalls: (readonly string[] | undefined)[] = [];
+    const h = harness([agent("worker")]);
+    h.deps.skillPointers = (_agent, skills) => {
+      receivedSkillsCalls.push(skills);
+      return [];
+    };
+    await executePlan(
+      {
+        mode: "tasks",
+        steps: [
+          { agent: "worker", task: "a", label: "a", skills: ["step-skill"] },
+        ],
+        skills: ["call-skill"],
+      },
+      h.deps,
+    );
+    expect(receivedSkillsCalls[0]).toEqual(["call-skill", "step-skill"]);
+  });
+
+  it("does not pass skills when neither call nor step sets any", async () => {
+    const receivedSkillsCalls: (readonly string[] | undefined)[] = [];
+    const h = harness([agent("worker")]);
+    h.deps.skillPointers = (_agent, skills) => {
+      receivedSkillsCalls.push(skills);
+      return [];
+    };
+    await executePlan(
+      { mode: "tasks", steps: [{ agent: "worker", task: "a", label: "a" }] },
+      h.deps,
+    );
+    expect(receivedSkillsCalls[0]).toBeUndefined();
   });
 });
 

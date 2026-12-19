@@ -284,9 +284,20 @@ export function createClient(
   return client as unknown as ChildClient;
 }
 
-/** Skill pointers go first, so the child reads the checklist before it reads the task. */
-export function composePrompt(task: string, pointers: readonly string[]): string {
-  return pointers.length === 0 ? task : `${pointers.join("\n")}\n\n${task}`;
+/**
+ * Build the child prompt. Skill pointers go first, then the call-scoped context (Q68),
+ * then the task. Context is distinct from AGENTS.md, which Pi injects as repository context.
+ */
+export function composePrompt(
+  task: string,
+  pointers: readonly string[],
+  context?: string,
+): string {
+  const parts: string[] = [];
+  if (context !== undefined && context.trim() !== "") parts.push(context);
+  if (pointers.length > 0) parts.push(pointers.join("\n"));
+  parts.push(task);
+  return parts.join("\n\n");
 }
 
 /** Pull usage out of a `message_end` for an assistant message, and nothing else. */
@@ -337,6 +348,8 @@ export interface RunRequest {
   timeoutMs?: number;
   /** Session file to reopen before prompting; absent means a fresh child (Q65). */
   resume?: string;
+  /** Call-scoped context prepended to the child prompt (Q68). */
+  context?: string;
   client: ChildClient;
   skillPointers?: readonly string[];
 }
@@ -420,7 +433,7 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
   try {
     await client.start();
     if (request.resume !== undefined) await client.switchSession(request.resume);
-    await client.prompt(composePrompt(request.task, request.skillPointers ?? []));
+    await client.prompt(composePrompt(request.task, request.skillPointers ?? [], request.context));
     const waited = await raceTimeout(client.waitForIdle(), request.timeoutMs);
     if (waited.timedOut) {
       timedOut = true;

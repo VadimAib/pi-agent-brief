@@ -249,6 +249,22 @@ describe("composePrompt", () => {
   it("leaves the task alone when nothing is armed", () => {
     expect(composePrompt("do it", [])).toBe("do it");
   });
+
+  it("prepends context before pointers and task (Q68)", () => {
+    expect(composePrompt("do it", ["read /a before starting"], "scope: auth")).toBe(
+      "scope: auth\n\nread /a before starting\n\ndo it",
+    );
+  });
+
+  it("omits context when absent", () => {
+    expect(composePrompt("do it", ["read /a"])).toBe(
+      "read /a\n\ndo it",
+    );
+  });
+
+  it("omits empty context", () => {
+    expect(composePrompt("do it", [], "   ")).toBe("do it");
+  });
 });
 
 describe("assistantUsage", () => {
