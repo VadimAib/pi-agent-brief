@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, createConversationStore, renderCallText, renderResultText, usageReport, type BriefDetails } from "../src/ui.ts";
+import { agentsListing, buildCatalog, createConversationStore, renderCallText, renderResultText, usageReport, type BriefDetails } from "../src/ui.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
   return {
@@ -131,6 +131,36 @@ describe("agentsListing", () => {
 
   it("says how to add one when the list is empty", () => {
     expect(agentsListing([])).toContain(".pi/agents/<name>.md");
+  });
+});
+
+describe("buildCatalog (Q75)", () => {
+  it("returns an empty string when there are no agents", () => {
+    expect(buildCatalog([])).toBe("");
+  });
+
+  it("lists each agent with its tools and default skills", () => {
+    const catalog = buildCatalog([
+      { ...agent("reviewer"), tools: ["read", "glob"], skills: ["review-checklist"] },
+      { ...agent("worker"), skills: true },
+    ]);
+    expect(catalog).toContain("Agents (pass to brief({agent: ...})):");
+    expect(catalog).toContain("reviewer  reviewer does things; tools: read, glob; default skills: review-checklist");
+    expect(catalog).toContain("worker    worker does things; tools: all tools");
+    expect(catalog).toContain("Skills listed in <skills> can be armed for a child via brief({skills: [...]}).");
+  });
+
+  it("does not print a default-skills clause when the agent has none", () => {
+    const catalog = buildCatalog([{ ...agent("scout"), tools: ["read"], skills: false }]);
+    expect(catalog).not.toContain("default skills");
+  });
+
+  it("strips a trailing period from the description before appending tools", () => {
+    const catalog = buildCatalog([
+      { ...agent("reviewer"), description: "Review code and outputs.", tools: ["read"] },
+    ]);
+    expect(catalog).toContain("reviewer  Review code and outputs; tools: read");
+    expect(catalog).not.toContain("outputs.;");
   });
 });
 

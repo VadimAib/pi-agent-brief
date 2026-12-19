@@ -72,6 +72,28 @@ describe("resources_discover (Q51)", () => {
   });
 });
 
+describe("before_agent_start catalog (Q75)", () => {
+  it("injects the agent catalog as a system-prompt section", async () => {
+    const { api, handlers } = makeApi();
+    briefExtension(api);
+    await handlers.session_start![0]!({}, childContext());
+
+    const systemPromptOptions: { sections: Record<string, string> } = { sections: {} };
+    await handlers.before_agent_start![0]!({
+      messageType: "user",
+      prompt: "review the code",
+      systemPromptOptions,
+    });
+
+    const catalog = systemPromptOptions.sections.brief_catalog;
+    expect(catalog).toContain("Agents (pass to brief({agent: ...})):");
+    expect(catalog).toContain("reviewer");
+    expect(catalog).toContain("scout");
+    expect(catalog).toContain("worker");
+    expect(catalog).toContain("brief({skills: [...]})");
+  });
+});
+
 describe("before_provider_request (Q49)", () => {
   it("forces the temperature and seed the parent passed in the environment", async () => {
     const handoff = writeRulesFile([], "/project");

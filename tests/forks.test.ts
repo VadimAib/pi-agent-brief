@@ -335,3 +335,29 @@ describe("F31 — chain[] carries steps too", () => {
     ]);
   });
 });
+
+describe("F11 / F12 / F13 / F19 / F20 / F23 — features the source does not contain", () => {
+  it("F11: no worktree isolation is implemented", () => {
+    expect(srcFiles().some((text) => /\bworktree\b/i.test(text))).toBe(false);
+  });
+
+  it("F12: no model routing or fallback is implemented", () => {
+    expect(srcFiles().some((text) => /model.*(route|fallback|switch)/i.test(text))).toBe(false);
+  });
+
+  it("F13: no resume viewer UI is implemented", () => {
+    expect(srcFiles().some((text) => /\bviewer\b/i.test(text))).toBe(false);
+  });
+
+  it("F19: no ACP delegation is implemented", () => {
+    expect(srcFiles().some((text) => /ACP|Agent Client Protocol/i.test(text))).toBe(false);
+  });
+
+  it("F20: no multi-modal output is implemented", () => {
+    expect(srcFiles().some((text) => /\b(image|audio|video|multimodal)\b/i.test(text))).toBe(false);
+  });
+
+  it("F23: no distributed execution is implemented", () => {
+    expect(srcFiles().some((text) => /\b(cluster|worker_threads|net|child_process)\b/i.test(text))).toBe(false);
+  });
+});

@@ -413,16 +413,103 @@ describe("planBrief: context (Q68)", () => {
   });
 });
 
-describe("planBrief: resume is single-mode only (Q65)", () => {
-  it("rejects resume with tasks[] and chain[]", () => {
-    const tasks = planBrief({ tasks: [{ task: "a" }], resume: "/s.jsonl" });
-    expect("error" in tasks && tasks.error).toBe(
-      '"resume" is only valid with "task", not with "tasks" or "chain"',
+describe("planBrief: resume with tasks[] and chain[] (Q74)", () => {
+  it("accepts resume with tasks[] and a resumedStepIndex", () => {
+    const planned = planBrief({
+      tasks: [{ task: "a" }, { task: "b" }],
+      resume: "/s.jsonl",
+      resumedStepIndex: 1,
+    });
+    expect("plan" in planned && planned.plan.resume).toBe("/s.jsonl");
+    expect("plan" in planned && planned.plan.resumedStepIndex).toBe(1);
+  });
+
+  it("accepts resume with chain[] and a resumedStepIndex", () => {
+    const planned = planBrief({
+      chain: [{ task: "a" }, { task: "b" }],
+      resume: "/s.jsonl",
+      resumedStepIndex: 1,
+    });
+    expect("plan" in planned && planned.plan.resumedStepIndex).toBe(1);
+  });
+
+  it("rejects resumedStepIndex without resume", () => {
+    const rejected = planBrief({ tasks: [{ task: "a" }], resumedStepIndex: 0 });
+    expect("error" in rejected && rejected.error).toBe('"resumedStepIndex" requires "resume"');
+  });
+
+  it("rejects an out-of-range resumedStepIndex", () => {
+    const rejected = planBrief({ tasks: [{ task: "a" }], resume: "/s.jsonl", resumedStepIndex: 1 });
+    expect("error" in rejected && rejected.error).toBe(
+      '"resumedStepIndex" 1 is out of range; the call has 1 step(s)',
     );
-    const chain = planBrief({ chain: [{ task: "a" }], resume: "/s.jsonl" });
-    expect("error" in chain && chain.error).toBe(
-      '"resume" is only valid with "task", not with "tasks" or "chain"',
+  });
+
+  it("rejects a non-integer resumedStepIndex", () => {
+    const rejected = planBrief({ tasks: [{ task: "a" }], resume: "/s.jsonl", resumedStepIndex: 0.5 });
+    expect("error" in rejected && rejected.error).toBe(
+      '"resumedStepIndex" must be a non-negative integer',
     );
+  });
+});
+
+describe("executePlan: resume skips completed steps (Q74)", () => {
+  it("skips steps before resumedStepIndex and resumes only the one at it", async () => {
+    const h = harness([agent("worker", { tools: ["read"] })], [outcome("b"), outcome("c")]);
+    const result = await executePlan(
+      {
+        mode: "tasks",
+        steps: [
+          { agent: "worker", task: "a", label: "a" },
+          { agent: "worker", task: "b", label: "b" },
+          { agent: "worker", task: "c", label: "c" },
+        ],
+        resume: "/s.jsonl",
+        resumedStepIndex: 1,
+      },
+      h.deps,
+    );
+    expect(result.outcomes.map((entry) => entry.label)).toEqual(["b", "c"]);
+    expect(h.requests[0]!.resume).toBe("/s.jsonl");
+    expect(h.requests[1]!.resume).toBeUndefined();
+  });
+
+  it("defaults resumedStepIndex to 0, resuming the first step", async () => {
+    const h = harness([agent("worker", { tools: ["read"] })], [outcome("a"), outcome("b")]);
+    const result = await executePlan(
+      {
+        mode: "tasks",
+        steps: [
+          { agent: "worker", task: "a", label: "a" },
+          { agent: "worker", task: "b", label: "b" },
+        ],
+        resume: "/s.jsonl",
+      },
+      h.deps,
+    );
+    expect(result.outcomes.map((entry) => entry.label)).toEqual(["a", "b"]);
+    expect(h.requests[0]!.resume).toBe("/s.jsonl");
+    expect(h.requests[1]!.resume).toBeUndefined();
+  });
+
+  it("skips chain steps before resumedStepIndex", async () => {
+    const h = harness([agent("worker", { tools: ["read"] })], [outcome("b"), outcome("c")]);
+    const result = await executePlan(
+      {
+        mode: "chain",
+        steps: [
+          { agent: "worker", task: "a", label: "a" },
+          { agent: "worker", task: "b", label: "b" },
+          { agent: "worker", task: "c", label: "c" },
+        ],
+        resume: "/s.jsonl",
+        resumedStepIndex: 1,
+      },
+      h.deps,
+    );
+    expect(result.outcomes.map((entry) => entry.label)).toEqual(["b", "c"]);
+    expect(h.requests[0]!.resume).toBe("/s.jsonl");
+    expect(h.requests[1]!.resume).toBeUndefined();
   });
 });
 

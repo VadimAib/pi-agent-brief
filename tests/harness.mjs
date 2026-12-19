@@ -2,7 +2,7 @@
 /**
  * tests/harness.mjs — headless dispatch scenarios against a fake `RpcClient`.
  *
- * The nineteen scenarios below. This is the house pattern: no test framework, no timers
+ * The twenty-two scenarios below. This is the house pattern: no test framework, no timers
  * without work, one process, a results table, and a non-zero exit on the first failure.
  *
  * Run with `npm run test:harness`.
@@ -484,6 +484,31 @@ scenario("resume a saved session (Q65)", async () => {
   equal(result.outcomes[0].status, "ok", "status");
   equal(state.switches, ["/sessions/old.jsonl"], "switched to the saved session");
   equal(state.prompts, ["continue"], "prompted after switching");
+});
+
+scenario("resume a tasks[] step (Q74)", async () => {
+  // `resumedStepIndex` names which step the resume path belongs to. Steps before it are
+  // skipped; the step at it reopens the session; steps after it start fresh.
+  const first = fakeClient({ sessionFile: "/sessions/step-1.jsonl" });
+  const second = fakeClient({ sessionFile: "/sessions/step-2.jsonl" });
+  const planned = planBrief({
+    tasks: [
+      { agent: "worker", task: "a", label: "a" },
+      { agent: "worker", task: "b", label: "b" },
+      { agent: "worker", task: "c", label: "c" },
+    ],
+    resume: "/sessions/step-1.jsonl",
+    resumedStepIndex: 1,
+  });
+  assert("plan" in planned, "planBrief rejected a valid tasks resume call");
+
+  const result = await executePlan(
+    planned.plan,
+    deps({ clients: [{ client: first.client, state: first.state }, { client: second.client, state: second.state }] }),
+  );
+  equal(result.outcomes.map((entry) => entry.label), ["b", "c"], "step 0 skipped, 1 and 2 ran");
+  equal(first.state.switches, ["/sessions/step-1.jsonl"], "step 1 reopened its session");
+  equal(second.state.switches, [], "step 2 started fresh");
 });
 
 // ---------------------------------------------------------------- runner

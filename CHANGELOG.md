@@ -2,6 +2,17 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.4.0] — 2026-12-20
+
+### Added
+- `resume` now works with `tasks[]` and `chain[]`: pair the session path with
+  `resumedStepIndex` (default `0`) to name which step it belongs to. Steps before it are
+  skipped, the step at it reopens the session, and steps after it start fresh (Q74).
+- The model sees a `brief_catalog` system-prompt section listing every discovered agent
+  (name, description, tools, default skills) and the line that connects Pi's native
+  `<skills>` list to `brief({skills: [...]})`. It is injected through `before_agent_start`
+  and diffed by Pi, so an unchanged catalog costs nothing after the first turn (Q75).
+
 ## [0.3.0] — 2026-12-19
 
 ### Fixed

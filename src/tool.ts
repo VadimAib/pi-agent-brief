@@ -80,6 +80,8 @@ export interface BriefPlan {
   timeoutMs?: number;
   /** Session file from a previous run; reopens it instead of starting fresh (Q65). */
   resume?: string;
+  /** Which step the `resume` path belongs to; steps before it are skipped (Q74). */
+  resumedStepIndex?: number;
   /** Call-scoped context prepended to the child prompt (Q68): task scope, check command,
    *  known facts. Distinct from AGENTS.md, which Pi injects as repository context. */
   context?: string;
@@ -95,6 +97,10 @@ function positiveInt(value: unknown): number | undefined {
 
 function nonNegative(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 /** Read one step object. `where` names the position, so the message points at the culprit. */
@@ -253,11 +259,23 @@ export function planBrief(
   if (args.resume !== undefined) {
     const resume = nonEmpty(args.resume);
     if (resume === undefined) return { error: '"resume" must be a non-empty session path' };
-    // One session path cannot describe N children; a resume is a single-run operation.
-    if (mode !== "single") {
-      return { error: '"resume" is only valid with "task", not with "tasks" or "chain"' };
-    }
     plan.resume = resume;
+  }
+
+  if (args.resumedStepIndex !== undefined) {
+    const resumedStepIndex = nonNegativeInt(args.resumedStepIndex);
+    if (resumedStepIndex === undefined) {
+      return { error: '"resumedStepIndex" must be a non-negative integer' };
+    }
+    if (plan.resume === undefined) {
+      return { error: '"resumedStepIndex" requires "resume"' };
+    }
+    if (resumedStepIndex >= steps.length) {
+      return {
+        error: `"resumedStepIndex" ${resumedStepIndex} is out of range; the call has ${steps.length} step(s)`,
+      };
+    }
+    plan.resumedStepIndex = resumedStepIndex;
   }
 
   if (args.context !== undefined) {
@@ -373,7 +391,7 @@ async function withReservation<T>(
 export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<ExecutionResult> {
   const outcomes: BriefOutcome[] = [];
 
-  const runStep = async (step: BriefStep, task: string): Promise<BriefOutcome | { refused: string }> => {
+  const runStep = async (step: BriefStep, task: string, index: number): Promise<BriefOutcome | { refused: string }> => {
     const agent = deps.resolveAgent(step.agent);
     if (agent === undefined) {
       return {
@@ -412,6 +430,10 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
     const effectiveCallLimits: BudgetScope = { ...callLimits, maxTokens: effectiveMaxTokens };
 
     const runChildStep = async (): Promise<RunOutcome> => {
+      // The resume path belongs to one step: the one at `resumedStepIndex` (Q74). Steps
+      // before it are skipped by the caller; steps after it start fresh.
+      const resumePath =
+        plan.resume !== undefined && index === (plan.resumedStepIndex ?? 0) ? plan.resume : undefined;
       return deps.runChild({
         agent,
         task,
@@ -420,7 +442,7 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
         sessionLimits: deps.sessionLimits,
         counter: deps.counter,
         ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
-        ...(plan.resume === undefined ? {} : { resume: plan.resume }),
+        ...(resumePath === undefined ? {} : { resume: resumePath }),
         ...(plan.context === undefined ? {} : { context: plan.context }),
         client: deps.createClient(agent),
         // Effective skills for this step: union of call-level and step-level (agent-level
@@ -459,9 +481,13 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
 
   if (plan.mode === "chain") {
     let previous = "";
-    for (const step of plan.steps) {
+    const startIndex = plan.resumedStepIndex ?? 0;
+    for (const [index, step] of plan.steps.entries()) {
+      // Steps before the resumed one already ran; their output lives in the resumed
+      // session, so `previous` stays empty and the session supplies the context (Q74).
+      if (index < startIndex) continue;
       const task = previous === "" ? step.task : `${step.task}\n\nPrevious step output:\n${previous}`;
-      const result = await runStep(step, task);
+      const result = await runStep(step, task, index);
       if ("refused" in result) return { outcomes, refused: result.refused };
       outcomes.push(result);
       deps.onStep?.(result, outcomes.length - 1, plan.steps.length);
@@ -470,8 +496,12 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
     return { outcomes };
   }
 
-  const results = await pool(plan.steps, deps.maxConcurrent ?? MAX_CONCURRENT, async (step, index) => {
-    const result = await runStep(step, step.task);
+  const startIndex = plan.resumedStepIndex ?? 0;
+  const pending = plan.steps
+    .map((step, index) => ({ step, index }))
+    .filter(({ index }) => index >= startIndex);
+  const results = await pool(pending, deps.maxConcurrent ?? MAX_CONCURRENT, async ({ step, index }) => {
+    const result = await runStep(step, step.task, index);
     if (!("refused" in result)) deps.onStep?.(result, index, plan.steps.length);
     return result;
   });

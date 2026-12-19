@@ -110,6 +110,32 @@ export function agentsListing(agents: readonly AgentConfig[]): string {
     .join("\n");
 }
 
+/**
+ * The model-facing catalog of agents (Q75). Injected as a system-prompt section so the
+ * main-session model knows which subagents it can launch. Skills are already listed
+ * natively by Pi's `<skills>` section, so this only names the agents and connects the
+ * skill list to the `brief` tool. Pure: it formats a value it is given.
+ */
+export function buildCatalog(agents: readonly AgentConfig[]): string {
+  if (agents.length === 0) return "";
+  const width = Math.max(...agents.map((agent) => agent.name.length));
+  const lines = agents.map((agent) => {
+    const name = agent.name.padEnd(width);
+    const description = agent.description.replace(/\.$/, "");
+    const tools = agent.tools === undefined ? "all tools" : agent.tools.join(", ");
+    const skills =
+      Array.isArray(agent.skills) && agent.skills.length > 0
+        ? `; default skills: ${agent.skills.join(", ")}`
+        : "";
+    return `  ${name}  ${description}; tools: ${tools}${skills}`;
+  });
+  return [
+    "Agents (pass to brief({agent: ...})):",
+    ...lines,
+    "Skills listed in <skills> can be armed for a child via brief({skills: [...]}).",
+  ].join("\n");
+}
+
 export interface RetainedRun {
   label: string;
   text: string;

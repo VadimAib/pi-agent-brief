@@ -41,7 +41,7 @@ import {
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps } from "./tool.ts";
-import { agentsListing, createConversationStore, renderCall, renderResult, usageReport, type BriefDetails } from "./ui.ts";
+import { agentsListing, buildCatalog, createConversationStore, renderCall, renderResult, usageReport, type BriefDetails } from "./ui.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
@@ -197,6 +197,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
       lastUserPrompt = event.prompt;
       mentionCache.setPrompt(event.prompt);
     }
+    // Tell the model which subagents it can launch (Q75). Skills are already listed
+    // natively by Pi's `<skills>` section; this section adds the agents and the
+    // connection to `brief({skills: [...]})`. Pi diffs sections, so an unchanged
+    // catalog costs nothing after the first turn.
+    const catalog = buildCatalog(agents);
+    if (catalog !== "") event.systemPromptOptions.sections["brief_catalog"] = catalog;
   });
 
   // Child role: the fine level of enforcement (Q17).
@@ -313,7 +319,14 @@ export default function briefExtension(pi: ExtensionAPI): void {
       ),
       resume: Type.Optional(
         Type.String({
-          description: "Session file from a previous run; reopens it instead of starting fresh.",
+          description:
+            "Session file from a previous run; reopens it instead of starting fresh. With tasks[]/chain[], pair it with resumedStepIndex.",
+        }),
+      ),
+      resumedStepIndex: Type.Optional(
+        Type.Number({
+          description:
+            "Which step the resume path belongs to; steps before it are skipped. Defaults to 0.",
         }),
       ),
       context: Type.Optional(

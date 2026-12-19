@@ -71,7 +71,10 @@ brief({
   shadow a same-named shipped agent. List them with `/agents`. A child inherits the
   parent session's model and thinking level when the agent does not set `model` or
   `thinking`; a shipped agent sets neither, so it runs on the model you are already
-  using.
+  using. The model sees the full agent list in a `brief_catalog` system-prompt section
+  (name, description, tools, default skills), so it can pick an agent without calling
+  `/agents` first. Skills are listed natively by Pi's `<skills>` section; the catalog adds
+  the line that connects them to `brief({skills: [...]})`.
 - `tasks` accepts up to 8 steps; `chain` accepts up to 8 steps. Four run concurrently by
   default (`--brief-max-concurrent`, clamped to 8) — except that steps whose agent can
   write (`write`, `edit`, `bash`, or no tool restriction at all) are serialized among
@@ -97,9 +100,11 @@ brief({
 - `timeoutMs` is a wall-clock checkpoint. When it fires, the child is asked to wrap up and
   the session file survives so `resume` can point at it.
 - `resume` takes a session path from a previous run and reopens it instead of starting
-  fresh. It is valid only with `task`: one session path cannot describe N children. The
-  session budget stays shared, so a resume cannot bypass the ceiling; the per-call budget
-  is new.
+  fresh. With `tasks[]` and `chain[]`, pair it with `resumedStepIndex` (default `0`) to name
+  which step the path belongs to: steps before it are skipped, the step at it reopens the
+  session, and steps after it start fresh. `resumedStepIndex` without `resume` is a load
+  error, and an index outside the step range is rejected. The session budget stays shared,
+  so a resume cannot bypass the ceiling; the per-call budget is new.
 - `background: true` runs the call in the background: `brief` returns a `jobId` immediately
   without waiting, and `brief-result` collects the digest when ready. Use it for long
   exploration or review work that should not block the parent turn. While the job runs,
@@ -295,4 +300,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-19, version 0.3.0.*
+*Last updated: 2026-12-20, version 0.4.0.*
