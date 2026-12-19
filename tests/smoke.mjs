@@ -46,9 +46,10 @@ check("typecheck passes", () => {
   execSync("npx tsc --noEmit", { stdio: "pipe" });
 });
 
-// 4. The extension must load in a throwaway Pi session.
-check("pi -e ./index.ts loads (exit 0)", () => {
-  const result = execSync("pi -e ./index.ts", {
+// 4. The extension must load in a throwaway Pi session. `-ne` skips extension discovery,
+// so an installed copy of this package cannot conflict with the checkout under test.
+check("pi -ne -e ./index.ts loads (exit 0)", () => {
+  const result = execSync("pi -ne -e ./index.ts", {
     stdio: "pipe",
     encoding: "utf-8",
     timeout: 30_000,

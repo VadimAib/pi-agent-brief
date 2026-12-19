@@ -16,7 +16,7 @@
  *     "no rules" — silently dropping the rules would be the worst possible failure.
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,26 +31,45 @@ export const RULES_FILE = "rules.json";
 export const RULES_VERSION = 1;
 
 /**
+ * True when a path is a Pi entry point: the host CLI inside its package, or the managed
+ * launcher that execs it. Rejects an unrelated `process.argv[1]` such as a test runner.
+ */
+export function looksLikePiEntry(path: string): boolean {
+  return /(?:^|[\\/])pi-coding-agent[\\/]|pi-launcher\.(?:c|m)?js$/.test(path);
+}
+
+/**
  * Absolute path to the host CLI entry, so a child spawned from any cwd can start.
  *
  * `RpcClient` defaults `cliPath` to the relative string `"dist/cli.js"`, which resolves
  * against the child's cwd. A parent started from a project directory therefore spawns
  * `node <project>/dist/cli.js` and dies with `MODULE_NOT_FOUND` (found by the real-Pi
- * smoke run, Q55). Resolve the package's declared `bin.pi` from the installed package
- * instead, and return `undefined` rather than guessing when the layout is unknown.
+ * smoke run, Q55).
+ *
+ * Two sources, in order:
+ *   1. the installed package's declared `bin.pi`, when the host is a sibling dependency
+ *      (a checkout, or a project that installs the host itself);
+ *   2. the running entry, when it is the host CLI or the managed launcher. An extension
+ *      installed under `~/.pi/agent/npm` cannot resolve the host package, so this is the
+ *      only pointer left (found by installing the published 0.1.0).
  */
-export function resolveHostCliPath(): string | undefined {
+export function resolveHostCliPath(
+  argv1: string | undefined = process.argv[1],
+  resolvePackage: () => string = () => import.meta.resolve("@earendil-works/pi-coding-agent"),
+): string | undefined {
   try {
-    const entry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+    const entry = fileURLToPath(resolvePackage());
     const root = dirname(dirname(entry));
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf-8")) as {
       bin?: string | Record<string, string>;
     };
     const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.pi;
-    return bin === undefined ? undefined : join(root, bin);
+    if (bin !== undefined) return join(root, bin);
   } catch {
-    return undefined;
+    // The host is not a sibling dependency: fall through to the running entry.
   }
+  if (argv1 !== undefined && existsSync(argv1) && looksLikePiEntry(argv1)) return argv1;
+  return undefined;
 }
 
 /** Sent as a follow-up at the turn boundary when the soft limit fires (Q34). */

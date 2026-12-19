@@ -18,6 +18,7 @@ import {
   buildArgs,
   composePrompt,
   readRulesFile,
+  looksLikePiEntry,
   resolveChildModel,
   resolveChildThinking,
   resolveHostCliPath,
@@ -322,6 +323,26 @@ describe("writeRulesFile / readRulesFile", () => {
   });
 });
 
+describe("looksLikePiEntry", () => {
+  it("accepts the host CLI inside its package", () => {
+    expect(
+      looksLikePiEntry("C:\\x\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js"),
+    ).toBe(true);
+    expect(looksLikePiEntry("/home/u/node_modules/@earendil-works/pi-coding-agent/dist/cli.js")).toBe(
+      true,
+    );
+  });
+
+  it("accepts the managed launcher", () => {
+    expect(looksLikePiEntry("C:\\Users\\u\\.pi\\agent\\bin\\pi-launcher.js")).toBe(true);
+  });
+
+  it("rejects an unrelated entry such as a test runner", () => {
+    expect(looksLikePiEntry("/repo/node_modules/vitest/vitest.mjs")).toBe(false);
+    expect(looksLikePiEntry("/repo/dist/cli.js")).toBe(false);
+  });
+});
+
 describe("resolveHostCliPath", () => {
   it("returns an absolute path to an existing CLI entry", () => {
     const path = resolveHostCliPath();
@@ -334,6 +355,25 @@ describe("resolveHostCliPath", () => {
     const path = resolveHostCliPath()!;
     expect(path).toContain("@earendil-works");
     expect(path.endsWith("cli.js")).toBe(true);
+  });
+
+  it("falls back to the running entry when the host package is not resolvable", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-entry-"));
+    scratch.push(dir);
+    const launcher = join(dir, "pi-launcher.js");
+    require("node:fs").writeFileSync(launcher, "");
+    const path = resolveHostCliPath(launcher, () => {
+      throw new Error("not a sibling dependency");
+    });
+    expect(path).toBe(launcher);
+  });
+
+  it("returns undefined when neither source resolves", () => {
+    expect(
+      resolveHostCliPath("/definitely/not/here.js", () => {
+        throw new Error("not a sibling dependency");
+      }),
+    ).toBeUndefined();
   });
 });
 

@@ -19,11 +19,11 @@ start new work when the budget is gone.
 
 ```bash
 npm install        # once
-pi -e ./index.ts   # loads the extension in a throwaway session
+pi -ne -e ./index.ts   # loads the checkout in a throwaway session
 ```
 
-Once published: `pi install npm:pi-agent-brief`. Until then, load the checkout directly
-with `pi -e ./index.ts`.
+`-ne` skips extension discovery, so an installed copy of this package cannot conflict with
+the checkout. Once published: `pi install npm:pi-agent-brief`.
 
 The extension registers the `brief` tool and the `/agents` command. Two flags control the
 session budget; a third sets how many children run at once:
@@ -245,4 +245,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-19, version 0.1.0.*
+*Last updated: 2026-12-19, version 0.1.1.*

@@ -2,6 +2,11 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.1.1] — 2026-12-19
+
+### Fixed
+- A published install could not spawn a child: `resolveHostCliPath` found the host package only when it was a sibling dependency, which it is not for an extension installed under `~/.pi/agent/npm`. It now falls back to the running entry (`process.argv[1]`) when that entry is the host CLI or the managed launcher. Found by installing the published `0.1.0` and calling `brief`.
+
 ## [0.1.0] — 2026-12-19
 
 First release. One tool, `brief`, with modes `single` (`task`), `tasks[]` and `chain[]`.
@@ -45,4 +50,4 @@ Background mode, widget, `steer`, workflow engine, fan-out over a list, iterate-
 - `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md`, `CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md` and `LICENSE` only.
 - The three shipped agents are the baseline: `brief` works out of the box, and project or global agents shadow same-named shipped ones.
 
-*Last updated: 2026-12-19, version 0.1.0.*
+*Last updated: 2026-12-19, version 0.1.1.*
