@@ -41,14 +41,14 @@ function outcome(text: string, extra: Partial<RunOutcome> = {}): RunOutcome {
 interface Harness {
   deps: DispatchDeps;
   requests: RunRequest[];
-  counter: { state: ReturnType<typeof emptyBudget> };
+  counter: { state: ReturnType<typeof emptyBudget>; reserved?: number };
   steps: BriefOutcome[];
 }
 
 function harness(agents: AgentConfig[], runs: RunOutcome[] = []): Harness {
   const requests: RunRequest[] = [];
   const steps: BriefOutcome[] = [];
-  const counter = { state: emptyBudget() };
+  const counter: { state: ReturnType<typeof emptyBudget>; reserved?: number } = { state: emptyBudget(), reserved: 0 };
   let index = 0;
   const deps: DispatchDeps = {
     cwd: "/project",
@@ -537,5 +537,58 @@ describe("executePlan: a failed writer does not poison the lock (Q50)", () => {
       healthy.deps,
     );
     expect(result.outcomes[0]!.text).toBe("second");
+  });
+});
+
+describe("executePlan: session headroom on the envelope (Q71)", () => {
+  it("reports the session tokens left after the run", async () => {
+    const h = harness([agent("worker")], [outcome("done")]);
+    h.deps.sessionLimits = { maxTokens: 1_000_000 };
+    h.counter.state = { ...h.counter.state, tokens: 412_000 };
+
+    const result = await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] },
+      h.deps,
+    );
+
+    expect(result.outcomes[0]!.sessionRemaining).toBe(588_000);
+  });
+});
+
+describe("executePlan: session reservation (Q70)", () => {
+  it("clamps the effective per-call ceiling to what is left and shows it", async () => {
+    const h = harness([agent("worker")], [outcome("done")]);
+    h.deps.sessionLimits = { maxTokens: 50_000 };
+    h.counter.state = { ...h.counter.state, tokens: 20_000 };
+
+    const result = await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] },
+      h.deps,
+    );
+
+    // 50k ceiling - 20k spent = 30k left, below the 150k default call ceiling.
+    expect(h.requests[0]!.callLimits.maxTokens).toBe(30_000);
+    expect(result.outcomes[0]!.maxTokens).toBe(30_000);
+  });
+
+  it("releases the reservation when the step finishes", async () => {
+    const h = harness([agent("worker")], [outcome("done")]);
+    h.deps.sessionLimits = { maxTokens: 1_000_000 };
+
+    await executePlan({ mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] }, h.deps);
+
+    expect(h.counter.reserved).toBe(0);
+  });
+
+  it("releases the reservation when the step throws", async () => {
+    const h = harness([agent("worker")]);
+    h.deps.createClient = () => {
+      throw new Error("spawn failed");
+    };
+
+    await expect(
+      executePlan({ mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] }, h.deps),
+    ).rejects.toThrow("spawn failed");
+    expect(h.counter.reserved).toBe(0);
   });
 });

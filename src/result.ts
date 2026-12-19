@@ -36,6 +36,8 @@ export interface BriefOutcome {
   /** 0-100, or `undefined` when the host reported no context usage. */
   contextPercent: number | undefined;
   sessionFile: string | undefined;
+  /** Session tokens left after this run, or `undefined` when the ceiling is unknown. */
+  sessionRemaining?: number;
   text: string;
 }
 
@@ -48,6 +50,8 @@ export interface BriefStructured {
   cost: number | null;
   contextPercent: number | null;
   sessionFile: string | null;
+  /** Session tokens left after this run; `null` when the ceiling is unknown (Q71). */
+  sessionRemaining: number | null;
   truncated: boolean;
   /** Present for `tasks[]` and `chain[]`: every step's envelope, in input order (Q64). */
   steps?: BriefStructured[];
@@ -65,6 +69,7 @@ const stepFields = {
   cost: Type.Union([Type.Number(), Type.Null()]),
   contextPercent: Type.Union([Type.Number(), Type.Null()]),
   sessionFile: Type.Union([Type.String(), Type.Null()]),
+  sessionRemaining: Type.Union([Type.Number(), Type.Null()]),
   truncated: Type.Boolean(),
 };
 
@@ -91,7 +96,10 @@ export function envelopeLine(outcome: BriefOutcome): string {
   const context =
     outcome.contextPercent === undefined ? "ctx=?" : `ctx=${Math.round(outcome.contextPercent)}%`;
   const session = outcome.sessionFile === undefined ? "session=none" : `session=${outcome.sessionFile}`;
-  return `[${outcome.label} ${outcome.status} tokens=${outcome.tokens}/${outcome.maxTokens} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
+  // `left=` is the session headroom after this run, so the model can decide whether to
+  // start more work without a second call (Q71). Omitted when the ceiling is unknown.
+  const left = outcome.sessionRemaining === undefined ? "" : ` left=${outcome.sessionRemaining}`;
+  return `[${outcome.label} ${outcome.status} tokens=${outcome.tokens}/${outcome.maxTokens}${left} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
 }
 
 /**
@@ -120,6 +128,7 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
       cost: outcome.cost ?? null,
       contextPercent: outcome.contextPercent ?? null,
       sessionFile: outcome.sessionFile ?? null,
+      sessionRemaining: outcome.sessionRemaining ?? null,
       truncated: body.truncated,
     },
   };

@@ -223,6 +223,10 @@ export function buildArgs(
 ): string[] {
   const args: string[] = [];
 
+  // `extensions: false` means the child inherits no discovered extension (Q45). Without
+  // `-ne` the child discovers the installed copy of this package and conflicts with the
+  // explicit `--extension` below, so the field was parsed and silently dropped.
+  if (agent.extensions === false) args.push("-ne");
   if (extensionPath !== undefined) args.push("--extension", extensionPath);
   if (thinking !== undefined) args.push("--thinking", thinking);
   if (agent.tools !== undefined) {
@@ -357,6 +361,8 @@ export interface RunRequest {
 /** The session accumulator, mutable so concurrent runs share one ceiling. */
 export interface SessionCounter {
   state: BudgetState;
+  /** Tokens committed to in-flight steps that have not reported usage yet (Q70). */
+  reserved?: number;
 }
 
 export interface RunOutcome {

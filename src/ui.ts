@@ -10,6 +10,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentConfig } from "./agents.ts";
 import { formatCost } from "./budget.ts";
+import type { RunSummary } from "./records.ts";
 import type { BriefStructured } from "./result.ts";
 
 /** What the tool result carries in `details`, so the renderer needs no second lookup. */
@@ -81,7 +82,8 @@ export function renderResultText(details: BriefDetails, expanded: boolean): stri
   const context =
     details.contextPercent === null ? "ctx=?" : `ctx=${Math.round(details.contextPercent)}%`;
   const session = details.sessionFile === null ? "session=none" : `session=${details.sessionFile}`;
-  const header = `[${details.label} ${details.status} tokens=${details.tokens}/${details.maxTokens} cost=${formatCost(details.cost ?? undefined)} ${context} ${session}]`;
+  const left = details.sessionRemaining === null ? "" : ` left=${details.sessionRemaining}`;
+  const header = `[${details.label} ${details.status} tokens=${details.tokens}/${details.maxTokens}${left} cost=${formatCost(details.cost ?? undefined)} ${context} ${session}]`;
 
   if (!expanded) return header;
 
@@ -160,4 +162,45 @@ export function renderCall(
 /** `renderResult` for the tool definition. */
 export function renderResult(details: BriefDetails, expanded: boolean, _theme: Theme): Text {
   return new Text(renderResultText(details, expanded), 1, 0);
+}
+
+/** The session side of the usage report: what the budget accumulator knows. */
+export interface UsageSession {
+  tokens: number;
+  maxTokens: number;
+  cost: number | undefined;
+  maxCostUsd?: number;
+}
+
+/**
+ * The `/brief-usage` report (Q71). Two questions, one screen: how much is left, and where
+ * the spend went. Deliberately no averages — over two or three runs they mislead.
+ */
+export function usageReport(summary: RunSummary, session: UsageSession): string {
+  const left = Math.max(0, session.maxTokens - session.tokens);
+  const ceiling =
+    session.maxCostUsd === undefined
+      ? ""
+      : ` of ${formatCost(session.maxCostUsd)}`;
+  const lines = [
+    `brief usage — session ${session.tokens}/${session.maxTokens} tokens (${left} left), cost ${formatCost(session.cost)}${ceiling}`,
+  ];
+
+  if (summary.runs === 0) {
+    lines.push("  no runs recorded in this session");
+    return lines.join("\n");
+  }
+
+  const width = Math.max(5, ...summary.byLabel.map((entry) => entry.label.length));
+  lines.push(`  ${"label".padEnd(width)}  runs   tokens      cost  last`);
+  for (const entry of summary.byLabel) {
+    const when = entry.lastAt === 0 ? "-" : new Date(entry.lastAt).toISOString().slice(0, 16).replace("T", " ");
+    lines.push(
+      `  ${entry.label.padEnd(width)}  ${String(entry.runs).padStart(4)}  ${String(entry.tokens).padStart(7)}  ${formatCost(entry.cost).padStart(9)}  ${entry.lastStatus} ${when}`,
+    );
+  }
+  lines.push(
+    `  ${"total".padEnd(width)}  ${String(summary.runs).padStart(4)}  ${String(summary.tokens).padStart(7)}  ${formatCost(summary.cost).padStart(9)}`,
+  );
+  return lines.join("\n");
 }

@@ -25,7 +25,8 @@ pi -ne -e ./index.ts   # loads the checkout in a throwaway session
 `-ne` skips extension discovery, so an installed copy of this package cannot conflict with
 the checkout. Once published: `pi install npm:pi-agent-brief`.
 
-The extension registers the `brief` tool and the `/agents` command. Two flags control the
+The extension registers the `brief` tool, the `/agents` command and the `/brief-usage`
+command. Two flags control the
 session budget; a third sets how many children run at once:
 
 | Flag | Meaning | Default |
@@ -104,7 +105,11 @@ brief({
   exploration or review work that should not block the parent turn. While the job runs,
   `brief-result` reports `status: "running"`; when finished it returns the full digest
   envelope. A failed job reports its error. Completed and failed jobs are dropped from
-  memory after collection, and at most 1000 jobs are held (the oldest is evicted).
+  memory after collection, and at most 1000 jobs are held (the oldest is evicted). Each job
+  also leaves a durable record, so after a restart `brief-result` still knows the job: one
+  that was running is reported as `interrupted`, and one that had completed reports its
+  metadata and `session` path (the digest itself is not retained — the child's session file
+  holds the conversation).
 
 ### What a run returns
 
@@ -112,7 +117,7 @@ Every step returns an envelope line followed by the child's last assistant messa
 to a fixed bound (nothing is condensed — only cut):
 
 ```
-[scout ok tokens=12400/150000 cost=$0.0123 ctx=8% session=/sessions/child.jsonl]
+[scout ok tokens=12400/150000 left=588000 cost=$0.0123 ctx=8% session=/sessions/child.jsonl]
 <digest text>
 [truncated: 340 lines, 51200 bytes total]
 ```
@@ -121,7 +126,11 @@ Fields:
 
 - `label` — the step's display identity
 - `status` — `ok`, `timeout`, `aborted`, `denied`, `error`, or `refused`
-- `tokens` / `maxTokens` — spend vs. ceiling for this call
+- `tokens` / `maxTokens` — spend vs. ceiling for this call. `maxTokens` is the *effective*
+  ceiling: when the session has less left than the per-call ceiling, it is clamped to what
+  remains, so the number here is always the one that was enforced
+- `left` — session tokens left after this run, so the model can decide whether to start
+  more work without a second call
 - `cost` — `$0.0000`, or `cost=unavailable` when the provider reported no usable figure
 - `ctx` — context fill in percent, or `ctx=?`
 - `session` — the child's session file, or `session=none`
@@ -133,6 +142,24 @@ fields keeps working. While the call runs, each completed step is reported throu
 host's update channel, so the call line fills in as steps finish. Conversations are
 retained in memory (last 20 runs) so a digest that looks wrong can be re-checked — there
 is no `resume` viewer in v1.
+
+### Session spend
+
+The session ceiling is checked against tokens *committed* — spent plus the worst case of
+steps still running — not spent alone. A `tasks[]` call therefore cannot breach the
+ceiling by starting four children before any of them reports usage: each step reserves its
+per-call ceiling, clamped to what is left, and the clamp is what `maxTokens` shows.
+
+`/brief-usage` prints the session total, the headroom and a per-label breakdown read from
+the durable run records, so it survives compaction and a restart:
+
+```
+brief usage — session 412000/1000000 tokens (588000 left), cost $0.0123
+  label   runs   tokens      cost  last
+  scout      2    24800   $0.0246  ok 2026-12-19 14:02
+  worker     1     2300   $0.0000  ok 2026-12-19 14:05
+  total      3    27100   $0.0246
+```
 
 ---
 
@@ -268,4 +295,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-19, version 0.2.2.*
+*Last updated: 2026-12-19, version 0.3.0.*

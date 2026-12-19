@@ -15,7 +15,9 @@
 
 import type { AgentConfig } from "./agents.ts";
 import {
+  CHILD_FIXED_COST_TOKENS,
   DEFAULT_CALL_BUDGET,
+  MAX_TOKENS_FLAG,
   checkSessionBudget,
   resolveBudget,
   type BudgetScope,
@@ -294,7 +296,12 @@ export interface ExecutionResult {
   refused?: string;
 }
 
-function toOutcome(step: BriefStep, run: RunOutcome, maxTokens: number): BriefOutcome {
+function toOutcome(
+  step: BriefStep,
+  run: RunOutcome,
+  maxTokens: number,
+  sessionRemaining: number,
+): BriefOutcome {
   return {
     label: step.label,
     status: run.status,
@@ -303,6 +310,7 @@ function toOutcome(step: BriefStep, run: RunOutcome, maxTokens: number): BriefOu
     cost: run.cost,
     contextPercent: run.contextPercent,
     sessionFile: run.sessionFile,
+    sessionRemaining,
     text: run.text,
   };
 }
@@ -336,18 +344,36 @@ async function pool<T, R>(
  * The session budget is checked before every step, not once per call: a `chain` that
  * exhausts the budget on step two must not start step three (Q37).
  */
+/** Run `work` while holding `amount` tokens of the session budget, releasing them after. */
+async function withReservation<T>(
+  counter: SessionCounter,
+  amount: number,
+  work: () => Promise<T>,
+): Promise<T> {
+  counter.reserved = (counter.reserved ?? 0) + amount;
+  try {
+    return await work();
+  } finally {
+    counter.reserved = (counter.reserved ?? amount) - amount;
+  }
+}
+
+/**
+ * Dispatch a plan.
+ *
+ * The session budget is checked before every step, not once per call: a `chain` that
+ * exhausts the budget on step two must not start step three (Q37).
+ *
+ * The check counts tokens committed to in-flight steps, not just tokens spent (Q70): a
+ * concurrent step reports usage only on `message_end`, so four lanes would otherwise pass
+ * the same pre-check and breach the ceiling. Each step reserves its worst case, clamped to
+ * what is left, and the clamp becomes the step's effective per-call ceiling - visible in
+ * the envelope as `tokens=N/maxTokens`.
+ */
 export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<ExecutionResult> {
   const outcomes: BriefOutcome[] = [];
 
-  const refuse = (): string | undefined => {
-    const verdict = checkSessionBudget(deps.counter.state, deps.sessionLimits);
-    return verdict.allowed ? undefined : verdict.reason;
-  };
-
   const runStep = async (step: BriefStep, task: string): Promise<BriefOutcome | { refused: string }> => {
-    const refusal = refuse();
-    if (refusal !== undefined) return { refused: refusal };
-
     const agent = deps.resolveAgent(step.agent);
     if (agent === undefined) {
       return {
@@ -368,12 +394,29 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       { maxTokens: plan.maxTokens, maxCostUsd: plan.maxCostUsd },
     );
 
+    // The ceiling is checked against spent + reserved, never spent alone (Q70).
+    const reserved = deps.counter.reserved ?? 0;
+    const verdict = checkSessionBudget(deps.counter.state, deps.sessionLimits, reserved);
+    if (!verdict.allowed) return { refused: verdict.reason! };
+
+    const remaining = deps.sessionLimits.maxTokens - deps.counter.state.tokens - reserved;
+    if (remaining < CHILD_FIXED_COST_TOKENS) {
+      return {
+        refused: `session budget exhausted: ${remaining} tokens left, below the ${CHILD_FIXED_COST_TOKENS}-token child fixed cost (${MAX_TOKENS_FLAG}); refusing to start`,
+      };
+    }
+
+    // Reserve the worst case, clamped to what is left. The clamp is the step's effective
+    // per-call ceiling, so the envelope shows it instead of hiding it (Q70).
+    const effectiveMaxTokens = Math.min(callLimits.maxTokens, remaining);
+    const effectiveCallLimits: BudgetScope = { ...callLimits, maxTokens: effectiveMaxTokens };
+
     const runChildStep = async (): Promise<RunOutcome> => {
       return deps.runChild({
         agent,
         task,
         cwd: deps.cwd,
-        callLimits,
+        callLimits: effectiveCallLimits,
         sessionLimits: deps.sessionLimits,
         counter: deps.counter,
         ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
@@ -394,19 +437,24 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
     // `next` is captured locally: after the `await` below, other steps may have already
     // advanced the module-level `writerLock`, so re-reading it would make every step
     // await the newest chain and get the last step's outcome.
-    let run: RunOutcome;
-    if (isWriterStep(step, agent)) {
-      const previous = writerLock;
-      const next = previous.then(runChildStep);
-      // Keep the chain alive if this step rejects: a failed spawn must not block later writers.
-      writerLock = next.catch(() => undefined);
-      await previous.catch(() => undefined);
-      run = await next;
-    } else {
-      run = await runChildStep();
-    }
+    const run = await withReservation(deps.counter, effectiveMaxTokens, async () => {
+      if (isWriterStep(step, agent)) {
+        const previous = writerLock;
+        const next = previous.then(runChildStep);
+        // Keep the chain alive if this step rejects: a failed spawn must not block later writers.
+        writerLock = next.catch(() => undefined);
+        await previous.catch(() => undefined);
+        return next;
+      }
+      return runChildStep();
+    });
 
-    return toOutcome(step, run, callLimits.maxTokens);
+    return toOutcome(
+      step,
+      run,
+      effectiveMaxTokens,
+      deps.sessionLimits.maxTokens - deps.counter.state.tokens,
+    );
   };
 
   if (plan.mode === "chain") {

@@ -112,3 +112,128 @@ export function readRunRecords(entries: readonly CustomEntryLike[]): RunRecord[]
 
 /** Re-exported so callers do not have to reach into `budget.ts` for the accumulator type. */
 export type { BudgetState, UsageLike };
+
+/** One label's share of the session spend, aggregated from the durable run records. */
+export interface LabelSummary {
+  label: string;
+  runs: number;
+  tokens: number;
+  /** `undefined` when any run under this label reported no usable cost. */
+  cost: number | undefined;
+  lastStatus: string;
+  lastAt: number;
+}
+
+/** The whole session's spend, aggregated from the durable run records (Q71). */
+export interface RunSummary {
+  runs: number;
+  tokens: number;
+  /** `undefined` when any run reported no usable cost: a partial total is not a total. */
+  cost: number | undefined;
+  byLabel: LabelSummary[];
+}
+
+/**
+ * Aggregate run records per label. Pure: no clock, no I/O. A single run without a cost
+ * figure makes the label's total `undefined` and the session total with it, matching the
+ * budget accumulator's rule (Q33/Q44): a total you cannot compute is not a total.
+ */
+export function summarizeRuns(records: readonly RunRecord[]): RunSummary {
+  const labels = new Map<string, LabelSummary>();
+  let tokens = 0;
+  let cost: number | undefined = 0;
+
+  for (const record of records) {
+    tokens += record.tokens;
+    cost = cost === undefined || record.cost === undefined ? undefined : cost + record.cost;
+
+    const existing = labels.get(record.label);
+    if (existing === undefined) {
+      labels.set(record.label, {
+        label: record.label,
+        runs: 1,
+        tokens: record.tokens,
+        cost: record.cost,
+        lastStatus: record.status,
+        lastAt: record.at,
+      });
+      continue;
+    }
+    existing.runs += 1;
+    existing.tokens += record.tokens;
+    existing.cost = existing.cost === undefined || record.cost === undefined ? undefined : existing.cost + record.cost;
+    if (record.at >= existing.lastAt) {
+      existing.lastStatus = record.status;
+      existing.lastAt = record.at;
+    }
+  }
+
+  return {
+    runs: records.length,
+    tokens,
+    cost,
+    byLabel: [...labels.values()].sort((a, b) => a.label.localeCompare(b.label)),
+  };
+}
+
+export const JOB_RECORD = "agent-brief:job";
+
+export type JobStatus = "running" | "completed" | "failed" | "interrupted";
+
+/**
+ * A background job's durable trace (Q72). Deliberately metadata only: the digest can reach
+ * 50 KB (DEFAULT_MAX_BYTES), and the child's own session file already holds the full
+ * conversation, so `sessionFile` is the recovery path rather than a copy of the text.
+ */
+export interface JobRecord {
+  jobId: string;
+  status: JobStatus;
+  label?: string;
+  tokens?: number;
+  cost?: number;
+  sessionFile?: string;
+  error?: string;
+  at: number;
+}
+
+const JOB_STATUSES: readonly JobStatus[] = ["running", "completed", "failed", "interrupted"];
+
+export function appendJob(sink: RecordSink, record: JobRecord): void {
+  sink.appendEntry(JOB_RECORD, record);
+}
+
+export function readJobRecords(entries: readonly CustomEntryLike[]): JobRecord[] {
+  const records: JobRecord[] = [];
+  for (const entry of entries) {
+    if (entry.type !== "custom" || entry.customType !== JOB_RECORD) continue;
+    const data = entry.data;
+    if (typeof data !== "object" || data === null) continue;
+    const record = data as Partial<JobRecord>;
+    if (typeof record.jobId !== "string") continue;
+    if (typeof record.status !== "string") continue;
+    if (!JOB_STATUSES.includes(record.status as JobStatus)) continue;
+    records.push({
+      jobId: record.jobId,
+      status: record.status as JobStatus,
+      at: typeof record.at === "number" ? record.at : 0,
+      ...(typeof record.label === "string" ? { label: record.label } : {}),
+      ...(typeof record.tokens === "number" ? { tokens: record.tokens } : {}),
+      ...(typeof record.cost === "number" ? { cost: record.cost } : {}),
+      ...(typeof record.sessionFile === "string" ? { sessionFile: record.sessionFile } : {}),
+      ...(typeof record.error === "string" ? { error: record.error } : {}),
+    });
+  }
+  return records;
+}
+
+/**
+ * The last record per job. A job recorded as `running` means the parent died mid-run: it is
+ * reported as `interrupted`, never as still running, because nothing will ever finish it.
+ */
+export function restoreJobs(records: readonly JobRecord[]): JobRecord[] {
+  const byId = new Map<string, JobRecord>();
+  for (const record of records) byId.set(record.jobId, record);
+  return [...byId.values()].map((record) =>
+    record.status === "running" ? { ...record, status: "interrupted" as const } : record,
+  );
+}

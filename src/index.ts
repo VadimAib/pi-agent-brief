@@ -31,7 +31,7 @@ import {
   type BudgetScope,
 } from "./budget.ts";
 import { describeDecision, evaluatePermission, type PermissionRule } from "./permissions.ts";
-import { appendBudget, appendChildUsage, appendRun, restoreBudget } from "./records.ts";
+import { appendBudget, appendChildUsage, appendJob, appendRun, readJobRecords, readRunRecords, restoreBudget, restoreJobs, summarizeRuns } from "./records.ts";
 import { briefOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
 import {
   RULES_ENV,
@@ -41,7 +41,7 @@ import {
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps } from "./tool.ts";
-import { agentsListing, createConversationStore, renderCall, renderResult, type BriefDetails } from "./ui.ts";
+import { agentsListing, createConversationStore, renderCall, renderResult, usageReport, type BriefDetails } from "./ui.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
@@ -73,14 +73,19 @@ export default function briefExtension(pi: ExtensionAPI): void {
   let lastUserPrompt = "";
   let childTemperature: number | undefined;
   let childSeed: number | undefined;
-  const counter = { state: emptyBudget() };
+  const counter = { state: emptyBudget(), reserved: 0 };
 
   /** Background jobs: jobId -> outcome. Kept in memory for the lifetime of the extension. */
   interface BriefJob {
-    status: "running" | "completed" | "failed";
+    status: "running" | "completed" | "failed" | "interrupted";
     result?: BriefDetails;
     error?: string;
     steps: BriefOutcome[];
+    /** Present on a job restored from the branch: the digest is not retained (Q72). */
+    sessionFile?: string;
+    label?: string;
+    tokens?: number;
+    cost?: number;
   }
   /** Cap on in-memory background jobs to prevent unbounded growth. */
   const MAX_JOBS = 1000;
@@ -151,6 +156,20 @@ export default function briefExtension(pi: ExtensionAPI): void {
     } else {
       counter.state = restored.state;
     }
+
+    // Parent role: recover background jobs from the branch (Q72). A job recorded as
+    // `running` was cut off by the restart and is reported as `interrupted`.
+    for (const record of restoreJobs(readJobRecords(ctx.sessionManager.getBranch() as never))) {
+      jobs.set(record.jobId, {
+        status: record.status,
+        steps: [],
+        ...(record.sessionFile === undefined ? {} : { sessionFile: record.sessionFile }),
+        ...(record.label === undefined ? {} : { label: record.label }),
+        ...(record.tokens === undefined ? {} : { tokens: record.tokens }),
+        ...(record.cost === undefined ? {} : { cost: record.cost }),
+        ...(record.error === undefined ? {} : { error: record.error }),
+      });
+    }
   });
 
   // Child role: force the agent's temperature/seed on the provider payload (Q49).
@@ -213,6 +232,25 @@ export default function briefExtension(pi: ExtensionAPI): void {
     description: "List the agents available to brief",
     handler: async (_args, ctx) => {
       ctx.ui.notify(agentsListing(agents), "info");
+    },
+  });
+
+  // The read surface for the spend the extension already records (Q71). Reads the durable
+  // branch, not memory, so it survives compaction and a restart.
+  pi.registerCommand("brief-usage", {
+    description: "Show the session spend and the remaining brief budget",
+    handler: async (_args, ctx) => {
+      const records = readRunRecords(ctx.sessionManager.getBranch() as never);
+      const limits = sessionLimits();
+      ctx.ui.notify(
+        usageReport(summarizeRuns(records), {
+          tokens: counter.state.tokens,
+          maxTokens: limits.maxTokens,
+          cost: counter.state.cost,
+          ...(limits.maxCostUsd === undefined ? {} : { maxCostUsd: limits.maxCostUsd }),
+        }),
+        "info",
+      );
     },
   });
 
@@ -347,6 +385,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
           if (oldest !== undefined) jobs.delete(oldest);
         }
         jobs.set(jobId, { status: "running", steps: jobSteps });
+        appendJob(pi, { jobId, status: "running", at: Date.now() });
 
         const bgDeps = makeDeps((outcome) => {
           jobSteps.push(outcome);
@@ -359,6 +398,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
             const result = await executePlan(plan, bgDeps);
             if (result.refused !== undefined) {
               jobs.set(jobId, { status: "failed", error: result.refused, steps: jobSteps });
+              appendJob(pi, { jobId, status: "failed", error: result.refused, at: Date.now() });
               return;
             }
             const blocks: string[] = [];
@@ -384,8 +424,18 @@ export default function briefExtension(pi: ExtensionAPI): void {
               plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
             const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
             jobs.set(jobId, { status: "completed", result: details, steps: jobSteps });
+            appendJob(pi, {
+              jobId,
+              status: "completed",
+              label: lastOutcome.label,
+              tokens: lastOutcome.tokens,
+              ...(lastOutcome.cost === undefined ? {} : { cost: lastOutcome.cost }),
+              ...(lastOutcome.sessionFile === undefined ? {} : { sessionFile: lastOutcome.sessionFile }),
+              at: Date.now(),
+            });
           } catch (error) {
             jobs.set(jobId, { status: "failed", error: String(error), steps: jobSteps });
+            appendJob(pi, { jobId, status: "failed", error: String(error), at: Date.now() });
           }
         })();
 
@@ -502,6 +552,27 @@ export default function briefExtension(pi: ExtensionAPI): void {
         };
       }
 
+      // Interrupted: the parent restarted mid-run, so nothing will ever finish it (Q72).
+      if (job.status === "interrupted") {
+        jobs.delete(jobId);
+        const where = job.sessionFile === undefined ? "" : `; session=${job.sessionFile}`;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `brief: job ${jobId} was interrupted by a restart${where}`,
+            },
+          ],
+          details: {},
+          isError: true,
+          structuredContent: {
+            jobId,
+            status: "interrupted",
+            sessionFile: job.sessionFile ?? null,
+          } as unknown as StructuredContent,
+        };
+      }
+
       // Completed or failed: hand back the result and drop the job from memory.
       jobs.delete(jobId);
 
@@ -511,6 +582,26 @@ export default function briefExtension(pi: ExtensionAPI): void {
           details: {},
           isError: true,
           structuredContent: { jobId, status: "failed", error: job.error ?? "unknown error" } as unknown as StructuredContent,
+        };
+      }
+
+      // A job restored from the branch has metadata but no digest (Q72): the child's own
+      // session file holds the conversation, so point at it instead of pretending.
+      if (job.result === undefined) {
+        const where = job.sessionFile === undefined ? "" : `; session=${job.sessionFile}`;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `brief: job ${jobId} completed before the restart; digest not retained${where}`,
+            },
+          ],
+          details: {},
+          structuredContent: {
+            jobId,
+            status: "completed",
+            sessionFile: job.sessionFile ?? null,
+          } as unknown as StructuredContent,
         };
       }
 

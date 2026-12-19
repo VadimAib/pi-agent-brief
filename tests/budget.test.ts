@@ -279,3 +279,23 @@ describe("serializeBudget / parseBudgetState", () => {
     ).toEqual({ error: 'budget record "overSinceTurn" must be a non-negative integer' });
   });
 });
+
+describe("checkSessionBudget: reservations (Q70)", () => {
+  const state = { tokens: 100_000, cost: 0, costBasis: "billed" as const, turns: 1, overSinceTurn: undefined };
+
+  it("counts reserved tokens against the ceiling", () => {
+    const verdict = checkSessionBudget(state, { maxTokens: 200_000 }, 150_000);
+    expect(verdict.allowed).toBe(false);
+    expect(verdict.reason).toContain("250000 tokens committed (100000 spent + 150000 reserved)");
+  });
+
+  it("allows when spent plus reserved still fits", () => {
+    expect(checkSessionBudget(state, { maxTokens: 300_000 }, 150_000).allowed).toBe(true);
+  });
+
+  it("keeps the plain message when nothing is reserved", () => {
+    const verdict = checkSessionBudget({ ...state, tokens: 300_000 }, { maxTokens: 200_000 });
+    expect(verdict.reason).toContain("300000 tokens > 200000");
+    expect(verdict.reason).not.toContain("committed");
+  });
+});

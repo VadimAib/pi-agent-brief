@@ -50,6 +50,13 @@ export interface BudgetScope {
 export const DEFAULT_CALL_MAX_TOKENS = 150_000;
 export const DEFAULT_SESSION_MAX_TOKENS = 1_000_000;
 
+/**
+ * The measured fixed cost of one child: prompt, tool declarations and the first turn
+ * (`.dev/ARCHITECTURE.md`, "Token budget": 1 900-2 500). Used as the preflight floor: below
+ * it a step cannot produce a coherent result, so it is refused instead of started (Q70).
+ */
+export const CHILD_FIXED_COST_TOKENS = 2_500;
+
 /** Named in the refusal message, so the model can tell the user what to raise. */
 export const MAX_TOKENS_FLAG = "brief-max-tokens";
 export const MAX_COST_FLAG = "brief-max-cost-usd";
@@ -185,15 +192,30 @@ export function recordUsage(
 /**
  * Refuse to start when the session is already over its ceiling. Called before a child is
  * spawned, so a session that has spent its budget cannot spend more.
+ *
+ * `reserved` is the tokens committed to steps that are already running but have not
+ * reported usage yet: the ceiling is checked against spent + reserved, because a concurrent
+ * step's spend arrives only on `message_end` (Q70).
  */
-export function checkSessionBudget(state: BudgetState, limits: BudgetScope): SessionVerdict {
-  const overTokens = state.tokens > limits.maxTokens;
+export function checkSessionBudget(
+  state: BudgetState,
+  limits: BudgetScope,
+  reserved = 0,
+): SessionVerdict {
+  const committed = state.tokens + reserved;
+  const overTokens = committed > limits.maxTokens;
   const overCost =
     limits.maxCostUsd !== undefined && state.cost !== undefined && state.cost > limits.maxCostUsd;
   if (!overTokens && !overCost) return { allowed: true };
 
   const parts: string[] = [];
-  if (overTokens) parts.push(`${state.tokens} tokens > ${limits.maxTokens} (${MAX_TOKENS_FLAG})`);
+  if (overTokens) {
+    parts.push(
+      reserved === 0
+        ? `${state.tokens} tokens > ${limits.maxTokens} (${MAX_TOKENS_FLAG})`
+        : `${committed} tokens committed (${state.tokens} spent + ${reserved} reserved) > ${limits.maxTokens} (${MAX_TOKENS_FLAG})`,
+    );
+  }
   if (overCost) {
     parts.push(`${formatCost(state.cost)} > ${formatCost(limits.maxCostUsd)} (${MAX_COST_FLAG})`);
   }

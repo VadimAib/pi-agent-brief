@@ -309,19 +309,23 @@ scenario("configurable concurrency", async () => {
 });
 
 scenario("budget exhaustion", async () => {
-  const { client, state } = fakeClient({ events: [messageEnd(600, 600), messageEnd(600, 600)] });
+  // The session ceiling is above the child fixed cost (2 500), so the step starts; the
+  // child then overshoots it, wraps up once and aborts on the grace turn (Q70).
+  const { client, state } = fakeClient({
+    events: [messageEnd(1000, 1000), messageEnd(1000, 1000), messageEnd(1000, 1000)],
+  });
   const planned = planBrief({ task: "spend it all" });
   assert("plan" in planned, "planBrief rejected a valid call");
 
-  const counter = { state: emptyBudget() };
+  const counter = { state: emptyBudget(), reserved: 0 };
   const result = await executePlan(
     planned.plan,
-    deps({ clients: [{ client, state }], counter, sessionLimits: { maxTokens: 1000 } }),
+    deps({ clients: [{ client, state }], counter, sessionLimits: { maxTokens: 3000 } }),
   );
   equal(result.outcomes[0].status, "aborted", "status");
   equal(state.followUps.length, 1, "one wrap-up");
   equal(state.aborts, 1, "aborted once");
-  assert(counter.state.tokens > 1000, "the session counter recorded the overshoot");
+  assert(counter.state.tokens > 3000, "the session counter recorded the overshoot");
 });
 
 scenario("session restore", async () => {

@@ -13,8 +13,11 @@ import {
   appendBudget,
   appendChildUsage,
   appendRun,
+  readJobRecords,
   readRunRecords,
   restoreBudget,
+  restoreJobs,
+  summarizeRuns,
   type CustomEntryLike,
   type HostUsage,
   type RecordSink,
@@ -146,5 +149,72 @@ describe("readRunRecords", () => {
   it("defaults a missing timestamp to zero rather than inventing one", () => {
     const entries: CustomEntryLike[] = [custom(RUN_RECORD, { label: "a", status: "ok", tokens: 1 })];
     expect(readRunRecords(entries)[0]?.at).toBe(0);
+  });
+});
+
+describe("summarizeRuns (Q71)", () => {
+  const run = (label: string, tokens: number, cost: number | undefined, at: number, status = "ok") => ({
+    label,
+    status,
+    tokens,
+    ...(cost === undefined ? {} : { cost }),
+    at,
+  });
+
+  it("aggregates per label and totals the session", () => {
+    const summary = summarizeRuns([
+      run("scout", 100, 0.01, 1),
+      run("scout", 200, 0.02, 3),
+      run("worker", 50, 0.005, 2),
+    ]);
+    expect(summary.runs).toBe(3);
+    expect(summary.tokens).toBe(350);
+    expect(summary.cost).toBeCloseTo(0.035);
+    expect(summary.byLabel.map((entry) => entry.label)).toEqual(["scout", "worker"]);
+    expect(summary.byLabel[0]).toMatchObject({ runs: 2, tokens: 300, lastAt: 3 });
+  });
+
+  it("keeps the last status by time, not by input order", () => {
+    const summary = summarizeRuns([run("scout", 1, 0, 9, "ok"), run("scout", 1, 0, 4, "timeout")]);
+    expect(summary.byLabel[0]!.lastStatus).toBe("ok");
+  });
+
+  it("poisons the total when one run reported no cost", () => {
+    const summary = summarizeRuns([run("scout", 1, 0.01, 1), run("worker", 1, undefined, 2)]);
+    expect(summary.cost).toBeUndefined();
+    expect(summary.byLabel.find((entry) => entry.label === "worker")!.cost).toBeUndefined();
+  });
+
+  it("returns an empty summary for no records", () => {
+    expect(summarizeRuns([])).toEqual({ runs: 0, tokens: 0, cost: 0, byLabel: [] });
+  });
+});
+
+describe("job records (Q72)", () => {
+  const entry = (data: unknown) => ({ type: "custom", customType: "agent-brief:job", data });
+
+  it("reads a valid job record and skips a malformed one", () => {
+    const records = readJobRecords([
+      entry({ jobId: "j1", status: "completed", label: "scout", tokens: 42, sessionFile: "/s.jsonl", at: 7 }),
+      entry({ jobId: "j2", status: "nonsense", at: 1 }),
+      entry({ status: "running" }),
+      { type: "custom", customType: "agent-brief:record", data: { jobId: "j3", status: "running" } },
+    ]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ jobId: "j1", status: "completed", tokens: 42, sessionFile: "/s.jsonl" });
+  });
+
+  it("keeps the last record per job", () => {
+    const restored = restoreJobs([
+      { jobId: "j1", status: "running", at: 1 },
+      { jobId: "j1", status: "completed", at: 2 },
+    ]);
+    expect(restored).toHaveLength(1);
+    expect(restored[0]!.status).toBe("completed");
+  });
+
+  it("turns a running job into interrupted, because nothing will finish it", () => {
+    const restored = restoreJobs([{ jobId: "j1", status: "running", at: 1 }]);
+    expect(restored[0]!.status).toBe("interrupted");
   });
 });

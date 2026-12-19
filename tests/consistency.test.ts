@@ -42,6 +42,16 @@ describe("envelope: the text and the TUI header agree", () => {
     expect(renderResultText(detailsOf(value), false)).toBe(envelopeLine(value));
   });
 
+  it("agrees with and without the session headroom (Q71)", () => {
+    const known = outcome({ sessionRemaining: 588_000 });
+    expect(renderResultText(detailsOf(known), false)).toBe(envelopeLine(known));
+    expect(envelopeLine(known)).toContain("left=588000");
+
+    const unknown = outcome();
+    expect(renderResultText(detailsOf(unknown), false)).toBe(envelopeLine(unknown));
+    expect(envelopeLine(unknown)).not.toContain("left=");
+  });
+
   it("agrees on every status", () => {
     for (const status of ["ok", "timeout", "aborted", "denied", "error", "refused"] as const) {
       const value = outcome({ status });

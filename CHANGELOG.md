@@ -2,6 +2,41 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.3.0] — 2026-12-19
+
+### Fixed
+- `extensions: false` in an agent's frontmatter now reaches the child as `-ne`. The field was
+  parsed and validated since Q45 but never applied, so the child discovered every installed
+  extension; with the same package also installed, the child exited 1 with
+  `Tool "brief" conflicts with ...`. Found by a real run, fixed in `buildArgs`.
+- The session ceiling could be breached by `tasks[]` concurrency: every step checked the
+  ceiling against tokens *spent*, and a concurrent step reports usage only on `message_end`,
+  so four lanes passed the same pre-check. Measured before: a 200 000 ceiling with four
+  steps at the 150 000 per-call ceiling spent **600 000 — 3x the ceiling**. Each step now
+  reserves its per-call ceiling, clamped to what is left, and the ceiling is checked against
+  spent + reserved (Q70).
+- A step no longer starts when the remaining session budget is below the measured child
+  fixed cost (1 900–2 500 tokens): it is refused before a child is spawned, instead of
+  spending and aborting afterwards (Q70).
+
+### Added
+- `left=` on the envelope and `sessionRemaining` on `structuredContent`: the session
+  headroom after each run, so the model can decide whether to start more work without a
+  second call (Q71).
+- `/brief-usage`: session total, headroom and a per-label breakdown, read from the durable
+  run records so it survives compaction and a restart (Q71).
+- Background jobs leave a durable record: after a restart `brief-result` reports a job that
+  was running as `interrupted`, and a job that had completed with its metadata and `session`
+  path. The digest itself is not persisted — the child's session file holds the conversation
+  (Q72).
+
+### Changed
+- `maxTokens` in the envelope is the *effective* per-call ceiling. When the session has less
+  left than the per-call ceiling, it is clamped to what remains, and the envelope shows the
+  clamped number rather than the requested one.
+- The USD ceiling is still enforced on spent cost only, so it remains soft under `tasks[]`
+  concurrency; this is documented as a guarantee boundary rather than hidden (Q70).
+
 ## [0.2.2] — 2026-12-19
 
 ### Added

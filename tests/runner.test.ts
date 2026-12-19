@@ -496,3 +496,20 @@ describe("runChild: resume (Q65)", () => {
     expect(client.switches).toEqual([]);
   });
 });
+
+describe("buildArgs: the extensions field is enforced (Q45)", () => {
+  it("passes -ne when the agent inherits no extensions", () => {
+    expect(buildArgs(agent({ extensions: false }))).toContain("-ne");
+  });
+
+  it("does not pass -ne when the agent inherits extensions", () => {
+    expect(buildArgs(agent({ extensions: true }))).not.toContain("-ne");
+  });
+
+  it("keeps the explicit extension alongside -ne, so the child loads exactly one copy", () => {
+    const args = buildArgs(agent({ extensions: false }), "/pkg/index.ts");
+    expect(args).toContain("-ne");
+    expect(args).toContain("--extension");
+    expect(args).toContain("/pkg/index.ts");
+  });
+});
