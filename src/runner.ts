@@ -317,22 +317,57 @@ export function assistantUsage(event: unknown): UsageLike | undefined {
   return fields.usage as UsageLike;
 }
 
-async function raceTimeout<T>(
-  promise: Promise<T>,
+/**
+ * The largest delay `setTimeout` accepts (2^31-1 ms, about 24.8 days).
+ *
+ * `RpcClient.waitForIdle` defaults to 60 000 ms and **rejects** when it fires, so calling it
+ * without an argument made the host's default the real ceiling: every child that worked for
+ * more than a minute ended as `error`, with no session file and its tokens already spent
+ * (Q76). `brief` owns the policy instead — the stop comes from the caller's abort signal or
+ * from `timeoutMs`, and the host timer is pushed out of reach.
+ */
+export const IDLE_WAIT_MAX_MS = 2_147_483_647;
+
+/** How a wait ended: the child settled, the wall-clock checkpoint fired, or the caller stopped it. */
+export type WaitOutcome = "settled" | "timeout" | "cancelled";
+
+/**
+ * Wait for the child to settle, but give up on `timeoutMs` or on the caller's abort.
+ *
+ * The child's promise is raced, not abandoned: a rejection still propagates, so a child that
+ * dies is reported as an error rather than as a timeout.
+ */
+async function waitForSettle(
+  promise: Promise<unknown>,
   ms: number | undefined,
-): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
-  if (ms === undefined) return { timedOut: false, value: await promise };
+  signal: AbortSignal | undefined,
+): Promise<WaitOutcome> {
+  if (signal?.aborted === true) return "cancelled";
+
+  const racers: Array<Promise<WaitOutcome>> = [promise.then(() => "settled" as const)];
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<{ timedOut: true }>((resolve) => {
-    timer = setTimeout(() => resolve({ timedOut: true }), ms);
-  });
+  if (ms !== undefined) {
+    racers.push(
+      new Promise<WaitOutcome>((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), ms);
+      }),
+    );
+  }
+  let onAbort: (() => void) | undefined;
+  if (signal !== undefined) {
+    racers.push(
+      new Promise<WaitOutcome>((resolve) => {
+        onAbort = () => resolve("cancelled");
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    );
+  }
+
   try {
-    return await Promise.race([
-      promise.then((value) => ({ timedOut: false as const, value })),
-      timeout,
-    ]);
+    return await Promise.race(racers);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (signal !== undefined && onAbort !== undefined) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -350,6 +385,11 @@ export interface RunRequest {
    */
   counter: SessionCounter;
   timeoutMs?: number;
+  /**
+   * The caller's abort signal. When it fires the child is aborted and stopped, so a run with
+   * no wall-clock ceiling can still be stopped from the parent (Q76).
+   */
+  signal?: AbortSignal;
   /** Session file to reopen before prompting; absent means a fresh child (Q65). */
   resume?: string;
   /** Call-scoped context prepended to the child prompt (Q68). */
@@ -431,27 +471,50 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
   });
 
   let timedOut = false;
+  let cancelled = false;
   let text = "";
   let stats: ChildStats | undefined;
   let stderr = "";
   let failure: string | undefined;
 
   try {
-    await client.start();
-    if (request.resume !== undefined) await client.switchSession(request.resume);
-    await client.prompt(composePrompt(request.task, request.skillPointers ?? [], request.context));
-    const waited = await raceTimeout(client.waitForIdle(), request.timeoutMs);
-    if (waited.timedOut) {
-      timedOut = true;
-      await client.abort();
+    // A caller that aborted before the spawn must not pay for a child (Q76).
+    if (request.signal?.aborted === true) {
+      cancelled = true;
+    } else {
+      await client.start();
+      if (request.resume !== undefined) await client.switchSession(request.resume);
+      await client.prompt(composePrompt(request.task, request.skillPointers ?? [], request.context));
+      const settled = await waitForSettle(
+        client.waitForIdle(IDLE_WAIT_MAX_MS),
+        request.timeoutMs,
+        request.signal,
+      );
+      if (settled === "timeout") {
+        timedOut = true;
+        await client.abort();
+      } else if (settled === "cancelled") {
+        cancelled = true;
+        await client.abort();
+      }
     }
-    stats = await client.getSessionStats();
-    text = (await client.getLastAssistantText()) ?? "";
   } catch (error) {
     failure = error instanceof Error ? error.message : String(error);
   } finally {
     stderr = client.getStderr();
     unsubscribe();
+    // Read the numbers before stopping: a failed, cancelled or timed-out run still has a
+    // session file, and `resume` needs it exactly then (Q27, Q76).
+    try {
+      stats = await client.getSessionStats();
+    } catch {
+      // The child never started, or is already gone.
+    }
+    try {
+      text = (await client.getLastAssistantText()) ?? "";
+    } catch {
+      // Same.
+    }
     try {
       await client.stop();
     } catch {
@@ -461,15 +524,19 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
 
   const status: BriefStatus = failure !== undefined
     ? "error"
-    : timedOut
-      ? "timeout"
-      : budgetVerdict === "abort"
-        ? "aborted"
-        : "ok";
+    : cancelled
+      ? "aborted"
+      : timedOut
+        ? "timeout"
+        : budgetVerdict === "abort"
+          ? "aborted"
+          : "ok";
 
+  const body = failure ?? text;
   const outcome: RunOutcome = {
     status,
-    text: failure ?? text,
+    // A cancelled run usually has no final message: say why the body is empty.
+    text: cancelled && body === "" ? "stopped by the caller before the agent finished" : body,
     tokens: call.tokens,
     cost: call.cost,
     contextPercent: stats?.contextUsage?.percent ?? undefined,

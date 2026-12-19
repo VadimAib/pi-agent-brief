@@ -302,6 +302,12 @@ export interface DispatchDeps {
   /** A fresh client per step: every step is its own child process. */
   createClient(agent: AgentConfig): ChildClient;
   runChild(request: RunRequest): Promise<RunOutcome>;
+  /**
+   * The caller's abort signal, forwarded to every child (Q76). With no wall-clock ceiling by
+   * default, this is what stops a run: the parent's abort reaches the child, and a `chain`
+   * starts no further step once it fires.
+   */
+  signal?: AbortSignal;
   /** Called as each step finishes, in completion order, so the caller can stream progress (Q63). */
   onStep?(outcome: BriefOutcome, index: number, total: number): void;
   /** Injected so the record timestamp is not read from a clock inside a pure module. */
@@ -442,6 +448,7 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
         sessionLimits: deps.sessionLimits,
         counter: deps.counter,
         ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
+        ...(deps.signal === undefined ? {} : { signal: deps.signal }),
         ...(resumePath === undefined ? {} : { resume: resumePath }),
         ...(plan.context === undefined ? {} : { context: plan.context }),
         client: deps.createClient(agent),
@@ -492,6 +499,9 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       outcomes.push(result);
       deps.onStep?.(result, outcomes.length - 1, plan.steps.length);
       previous = result.text;
+      // The caller stopped the run: starting the next step would spend tokens on work
+      // nobody is waiting for (Q76).
+      if (deps.signal?.aborted === true) break;
     }
     return { outcomes };
   }

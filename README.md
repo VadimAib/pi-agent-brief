@@ -98,7 +98,13 @@ brief({
 - `maxTokens` and `maxCostUsd` set a per-call ceiling; they layer over the agent's
   `.md` values over the global constant (call > agent > global).
 - `timeoutMs` is a wall-clock checkpoint. When it fires, the child is asked to wrap up and
-  the session file survives so `resume` can point at it.
+  the session file survives so `resume` can point at it. There is **no default**: a run is
+  bounded by its token and cost ceilings, not by a clock, so a child that needs ten minutes
+  gets ten minutes. Pass `timeoutMs` when you want a deadline.
+- **Stopping a run.** Abort the parent turn (Esc) and the child is aborted and stopped with
+  it; a `chain` starts no further step. With no default time ceiling this is the stop, and
+  it costs nothing to use: the child's session file is still reported, so `resume` works
+  afterwards.
 - `resume` takes a session path from a previous run and reopens it instead of starting
   fresh. With `tasks[]` and `chain[]`, pair it with `resumedStepIndex` (default `0`) to name
   which step the path belongs to: steps before it are skipped, the step at it reopens the
@@ -109,8 +115,12 @@ brief({
   without waiting, and `brief-result` collects the digest when ready. Use it for long
   exploration or review work that should not block the parent turn. While the job runs,
   `brief-result` reports `status: "running"`; when finished it returns the full digest
-  envelope. A failed job reports its error. Completed and failed jobs are dropped from
-  memory after collection, and at most 1000 jobs are held (the oldest is evicted). Each job
+  envelope. A failed job reports its error. `brief-result({ jobId, cancel: true })` stops a
+  running job: its children are aborted, and the job is reported as `cancelled` instead of
+  coming back as `completed` when the last child returns. A background job is deliberately
+  not tied to the tool call's abort signal, because it outlives that call — `cancel` is how
+  you stop it. Completed, failed and cancelled jobs are dropped from memory after
+  collection, and at most 1000 jobs are held (the oldest is evicted). Each job
   also leaves a durable record, so after a restart `brief-result` still knows the job: one
   that was running is reported as `interrupted`, and one that had completed reports its
   metadata and `session` path (the digest itself is not retained — the child's session file
@@ -130,7 +140,9 @@ to a fixed bound (nothing is condensed — only cut):
 Fields:
 
 - `label` — the step's display identity
-- `status` — `ok`, `timeout`, `aborted`, `denied`, `error`, or `refused`
+- `status` — `ok`, `timeout`, `aborted`, `denied`, `error`, or `refused`. `aborted` means
+  the run was stopped before it finished — by the budget ceiling or by the caller's abort;
+  the body says which when the child had no final message
 - `tokens` / `maxTokens` — spend vs. ceiling for this call. `maxTokens` is the *effective*
   ceiling: when the session has less left than the per-call ceiling, it is clamped to what
   remains, so the number here is always the one that was enforced
@@ -300,4 +312,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-20, version 0.4.0.*
+*Last updated: 2026-12-20, version 0.5.0.*

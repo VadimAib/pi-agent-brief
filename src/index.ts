@@ -77,7 +77,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
 
   /** Background jobs: jobId -> outcome. Kept in memory for the lifetime of the extension. */
   interface BriefJob {
-    status: "running" | "completed" | "failed" | "interrupted";
+    status: "running" | "completed" | "failed" | "interrupted" | "cancelled";
     result?: BriefDetails;
     error?: string;
     steps: BriefOutcome[];
@@ -86,11 +86,23 @@ export default function briefExtension(pi: ExtensionAPI): void {
     label?: string;
     tokens?: number;
     cost?: number;
+    /** Present while the job runs: `brief-result({ cancel: true })` aborts through it (Q77). */
+    controller?: AbortController;
   }
   /** Cap on in-memory background jobs to prevent unbounded growth. */
   const MAX_JOBS = 1000;
 
   const jobs = new Map<string, BriefJob>();
+
+  /**
+   * Finish a job unless the caller cancelled it (Q77). A cancelled job must not come back as
+   * `completed` when its last child finally returns, so every completion path goes through here.
+   */
+  function settleJob(jobId: string, patch: BriefJob): boolean {
+    if (jobs.get(jobId)?.status === "cancelled") return false;
+    jobs.set(jobId, patch);
+    return true;
+  }
 
   function generateJobId(): string {
     return `brief-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -348,7 +360,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
       "Call /agents to see the full list of available agents before choosing one.",
     ],
 
-    async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const planned = planBrief(params);
       if ("error" in planned) {
         return {
@@ -361,12 +373,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
       const skills = discoverSkills(ctx.cwd, getAgentDir());
 
       /** Build dispatch deps with a custom onStep callback (no duplication between modes). */
-      function makeDeps(onStep: (outcome: BriefOutcome) => void): DispatchDeps {
+      function makeDeps(onStep: (outcome: BriefOutcome) => void, abort?: AbortSignal): DispatchDeps {
         return {
           cwd: ctx.cwd,
           sessionLimits: sessionLimits(),
           counter,
           maxConcurrent: concurrency(),
+          // A background job outlives the tool call that started it, so it is deliberately
+          // not tied to that call's signal (Q76).
+          ...(abort === undefined ? {} : { signal: abort }),
           resolveAgent: (name) => agents.find((agent) => agent.name === name),
           skillPointers: (agent, callSkills) =>
             planSkills(skills.skills, agent.skills, callSkills, lastUserPrompt).pointers,
@@ -397,20 +412,21 @@ export default function briefExtension(pi: ExtensionAPI): void {
           const oldest = jobs.keys().next().value;
           if (oldest !== undefined) jobs.delete(oldest);
         }
-        jobs.set(jobId, { status: "running", steps: jobSteps });
+        const controller = new AbortController();
+        jobs.set(jobId, { status: "running", steps: jobSteps, controller });
         appendJob(pi, { jobId, status: "running", at: Date.now() });
 
         const bgDeps = makeDeps((outcome) => {
           jobSteps.push(outcome);
           const job = jobs.get(jobId);
           if (job) job.steps = jobSteps;
-        });
+        }, controller.signal);
 
         void (async () => {
           try {
             const result = await executePlan(plan, bgDeps);
             if (result.refused !== undefined) {
-              jobs.set(jobId, { status: "failed", error: result.refused, steps: jobSteps });
+              if (!settleJob(jobId, { status: "failed", error: result.refused, steps: jobSteps })) return;
               appendJob(pi, { jobId, status: "failed", error: result.refused, at: Date.now() });
               return;
             }
@@ -436,7 +452,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
             const finalStructured: BriefStructured =
               plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
             const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
-            jobs.set(jobId, { status: "completed", result: details, steps: jobSteps });
+            if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps })) return;
             appendJob(pi, {
               jobId,
               status: "completed",
@@ -447,7 +463,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
               at: Date.now(),
             });
           } catch (error) {
-            jobs.set(jobId, { status: "failed", error: String(error), steps: jobSteps });
+            if (!settleJob(jobId, { status: "failed", error: String(error), steps: jobSteps })) return;
             appendJob(pi, { jobId, status: "failed", error: String(error), at: Date.now() });
           }
         })();
@@ -475,7 +491,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
         } catch {
           // Progress is observability; a rendering failure must not lose the step's result.
         }
-      });
+      }, signal);
 
       const result = await executePlan(plan, deps);
 
@@ -532,9 +548,13 @@ export default function briefExtension(pi: ExtensionAPI): void {
     label: "Brief Result",
     description:
       "Return the result of a background brief job started with `brief(background: true)`. " +
-      "While the job runs, returns status \"running\"; when finished, returns the full digest.",
+      "While the job runs, returns status \"running\"; when finished, returns the full digest. " +
+      "Pass `cancel: true` to stop a running job.",
     parameters: Type.Object({
       jobId: Type.Optional(Type.String({ description: "Job id returned by a background brief call." })),
+      cancel: Type.Optional(
+        Type.Boolean({ description: "Stop a running job instead of collecting it." }),
+      ),
     }),
     outputSchema: briefOutputSchema,
 
@@ -554,6 +574,33 @@ export default function briefExtension(pi: ExtensionAPI): void {
           content: [{ type: "text", text: `brief-result: unknown job "${jobId}"` }],
           details: {},
           isError: true,
+        };
+      }
+
+      // Cancel first: a job with no wall-clock ceiling otherwise runs until the budget stops
+      // it, and a background job is not tied to the tool call's signal (Q76, Q77).
+      if (params?.cancel === true) {
+        if (job.status !== "running") {
+          return {
+            content: [{ type: "text", text: `brief: job ${jobId} is not running (${job.status})` }],
+            details: {},
+            isError: true,
+            structuredContent: { jobId, status: job.status } as unknown as StructuredContent,
+          };
+        }
+        job.controller?.abort();
+        job.status = "cancelled";
+        delete job.controller;
+        appendJob(pi, { jobId, status: "cancelled", at: Date.now() });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `brief: job ${jobId} cancelled; ${job.steps.length} step(s) had finished`,
+            },
+          ],
+          details: {},
+          structuredContent: { jobId, status: "cancelled" } as unknown as StructuredContent,
         };
       }
 
@@ -583,6 +630,22 @@ export default function briefExtension(pi: ExtensionAPI): void {
             status: "interrupted",
             sessionFile: job.sessionFile ?? null,
           } as unknown as StructuredContent,
+        };
+      }
+
+      // Cancelled: the caller stopped it, so there is no digest to hand back (Q77).
+      if (job.status === "cancelled") {
+        jobs.delete(jobId);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `brief: job ${jobId} was cancelled; ${job.steps.length} step(s) had finished`,
+            },
+          ],
+          details: {},
+          isError: true,
+          structuredContent: { jobId, status: "cancelled" } as unknown as StructuredContent,
         };
       }
 

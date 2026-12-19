@@ -46,6 +46,7 @@ function fakeClient(options = {}) {
     hang = false,
     failStart = false,
     delayMs = 0,
+    onPrompt,
     // Shared across every fake in a scenario: a per-client counter can never show overlap.
     tracker = { inFlight: 0, peak: 0 },
   } = options;
@@ -58,6 +59,8 @@ function fakeClient(options = {}) {
     starts: 0,
     stops: 0,
     switches: [],
+    /** Every argument `waitForIdle` was called with (Q76). */
+    idleTimeouts: [],
   };
 
   const client = {
@@ -80,6 +83,7 @@ function fakeClient(options = {}) {
       state.prompts.push(message);
       if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
       for (const event of events) for (const listener of listeners) listener(event);
+      if (onPrompt !== undefined) onPrompt(message);
     },
     async followUp(message) {
       state.followUps.push(message);
@@ -87,8 +91,15 @@ function fakeClient(options = {}) {
     async abort() {
       state.aborts += 1;
     },
-    async waitForIdle() {
-      if (hang) return new Promise(() => {});
+    async waitForIdle(timeout = 60000) {
+      state.idleTimeouts.push(timeout);
+      if (!hang) return;
+      // Model the host: its default is 60 s and it *rejects* when it fires, which is what
+      // turned every child that worked for a minute into an `error` (Q76).
+      if (timeout < 2_147_483_647) {
+        throw new Error("Timeout waiting for agent to become idle. Stderr: ");
+      }
+      return new Promise(() => {});
     },
     async getSessionStats() {
       return { sessionFile, tokens: { total: 0 }, cost: 0, contextUsage: { percent: 10 } };
@@ -130,13 +141,14 @@ function skill(name, manual = false) {
 }
 
 /** Build dispatch deps. `clients` is a queue of fakes, one per step. */
-function deps({ agents = [agent("worker")], clients = [], counter = { state: emptyBudget() }, sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent } = {}) {
+function deps({ agents = [agent("worker")], clients = [], counter = { state: emptyBudget() }, sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent, signal } = {}) {
   let index = 0;
   return {
     cwd: "/project",
     sessionLimits,
     counter,
     ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
+    ...(signal === undefined ? {} : { signal }),
     resolveAgent: (name) => agents.find((entry) => entry.name === name),
     skillPointers,
     createClient: () => {
@@ -231,6 +243,40 @@ scenario("resume", async () => {
 
   const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
   equal(result.outcomes[0].sessionFile, "/sessions/keep-me.jsonl", "session file survives a timeout");
+});
+
+scenario("the host's 60 s idle default is out of reach (Q76)", async () => {
+  // `RpcClient.waitForIdle` defaults to 60 000 ms and rejects when it fires. Passing no
+  // argument made that default the real ceiling: a child that worked for a minute was
+  // reported as an error with its tokens already spent and no session file.
+  const { client, state } = fakeClient({ text: "a long digest" });
+  const planned = planBrief({ task: "take your time" });
+  assert("plan" in planned, "planBrief rejected a valid single call");
+
+  const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
+  equal(state.idleTimeouts.length, 1, "waitForIdle called once");
+  assert(state.idleTimeouts[0] >= 2_147_483_647, `waitForIdle got ${state.idleTimeouts[0]}, expected the host default to be pushed out of reach`);
+  equal(result.outcomes[0].status, "ok", "status");
+});
+
+scenario("caller abort stops the child and the chain (Q76)", async () => {
+  // With no wall-clock ceiling by default, the caller's abort is the stop. It must reach the
+  // child and it must stop the chain from starting the next step.
+  const controller = new AbortController();
+  const first = fakeClient({ text: "step one", onPrompt: () => controller.abort() });
+  const second = fakeClient({ text: "step two" });
+  const planned = planBrief({ chain: [{ task: "first" }, { task: "second" }] });
+  assert("plan" in planned, "planBrief rejected a valid chain call");
+
+  const result = await executePlan(
+    planned.plan,
+    deps({ clients: [{ client: first.client, state: first.state }, { client: second.client, state: second.state }], signal: controller.signal }),
+  );
+  equal(result.outcomes.length, 1, "only the first step ran");
+  equal(result.outcomes[0].status, "aborted", "status");
+  equal(first.state.aborts, 1, "the child was aborted");
+  equal(first.state.stops, 1, "the child was stopped");
+  equal(second.state.starts, 0, "the second child never started");
 });
 
 scenario("permission denial", async () => {

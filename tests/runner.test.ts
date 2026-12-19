@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
 import { emptyBudget, type BudgetScope } from "../src/budget.ts";
 import {
+  IDLE_WAIT_MAX_MS,
   RULES_ENV,
   RULES_VERSION,
   WRAP_UP_MESSAGE,
@@ -72,6 +73,8 @@ interface FakeClient extends ChildClient {
   startCount: number;
   stopCount: number;
   switches: string[];
+  /** Every argument `waitForIdle` was called with, so the host default can be asserted (Q76). */
+  idleTimeouts: Array<number | undefined>;
 }
 
 function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
@@ -83,6 +86,7 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     startCount: 0,
     stopCount: 0,
     switches: [],
+    idleTimeouts: [],
     async start() {
       client.startCount += 1;
     },
@@ -107,11 +111,16 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     async abort() {
       client.abortCount += 1;
     },
-    async waitForIdle() {},
+    async waitForIdle(timeout) {
+      client.idleTimeouts.push(timeout);
+    },
     async getSessionStats() {
+      // A client that never started has no session, exactly like the real one.
+      if (client.startCount === 0) throw new Error("Client not started");
       return { sessionFile: "/s.jsonl", tokens: { total: 0 }, cost: 0, contextUsage: { percent: 12 }, ...stats };
     },
     async getLastAssistantText() {
+      if (client.startCount === 0) throw new Error("Client not started");
       return "the digest";
     },
     async switchSession(path) {
@@ -439,6 +448,54 @@ describe("runChild", () => {
     const result = await runChild(request(client, { timeoutMs: 10 }));
     expect(result.status).toBe("timeout");
     expect(client.abortCount).toBe(1);
+  });
+
+  it("pushes the host's 60 s idle default out of reach (Q76)", async () => {
+    // `RpcClient.waitForIdle` defaults to 60 000 ms and rejects when it fires. Leaving the
+    // argument out made that default the real ceiling: a child that worked for a minute was
+    // reported as an error with its tokens already spent.
+    const client = fakeClient([]);
+    await runChild(request(client));
+    expect(client.idleTimeouts).toEqual([IDLE_WAIT_MAX_MS]);
+    expect(IDLE_WAIT_MAX_MS).toBeGreaterThan(60_000);
+  });
+
+  it("keeps the session file when the wait rejects, so resume still works (Q27)", async () => {
+    const client = fakeClient([]);
+    client.waitForIdle = async () => {
+      throw new Error("Timeout waiting for agent to become idle.");
+    };
+    const result = await runChild(request(client));
+    expect(result.status).toBe("error");
+    expect(result.sessionFile).toBe("/s.jsonl");
+    expect(client.stopCount).toBe(1);
+  });
+
+  it("stops the child when the caller aborts (Q76)", async () => {
+    const client = fakeClient([]);
+    client.waitForIdle = () => new Promise(() => {});
+    const controller = new AbortController();
+    const running = runChild(request(client, { signal: controller.signal }));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort();
+    const result = await running;
+    expect(result.status).toBe("aborted");
+    expect(client.abortCount).toBe(1);
+    expect(client.stopCount).toBe(1);
+    expect(result.sessionFile).toBe("/s.jsonl");
+  });
+
+  it("does not spawn a child for an already-aborted caller", async () => {
+    const client = fakeClient([]);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runChild(request(client, { signal: controller.signal }));
+    expect(result.status).toBe("aborted");
+    expect(client.startCount).toBe(0);
+    expect(client.abortCount).toBe(0);
+    expect(client.stopCount).toBe(1);
+    expect(result.sessionFile).toBeUndefined();
+    expect(result.text).toBe("stopped by the caller before the agent finished");
   });
 
   it("reports a start failure as an error and still stops the client", async () => {

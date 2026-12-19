@@ -2,6 +2,38 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.5.0] — 2026-12-20
+
+### Fixed
+- **A run is no longer cut off after 60 seconds.** `runChild` called `RpcClient.waitForIdle()`
+  with no argument, and the host's default is 60 000 ms — and it *rejects* when it fires. The
+  host's default was therefore the real ceiling, and it failed the wrong way: the run was
+  reported as `error` rather than `timeout`, `getSessionStats()` was never reached, so
+  `sessionFile` was lost and `resume` had nothing to point at. Measured before: four parallel
+  children started at 23:19:38 and all four were recorded at 23:20:38 (60.46 s), 27 524 to
+  151 939 tokens each, `session=none`; three solo retries repeated it at 60.44 s, 60.92 s and
+  60.77 s. `waitForIdle` now receives the largest delay `setTimeout` accepts, so the host
+  timer cannot fire and `brief` owns the policy (Q76).
+- `sessionFile` is now reported for every outcome, including a failed, cancelled or
+  timed-out run: the stats are read before the child is stopped instead of only on the happy
+  path (Q27, Q76).
+
+### Added
+- **The caller's abort stops the child.** `brief` forwards the tool call's `AbortSignal` to
+  every child, and a `chain` starts no further step once it fires. With no default time
+  ceiling this is the stop. Measured after, on
+  `kilofree/nvidia/nemotron-3.5-super-vl:free`: a child that worked 79 s returned `ok` with
+  11 564 tokens and its session path; the same child aborted at 8 s returned `aborted` in
+  8 s with its session path (Q76).
+- `brief-result({ jobId, cancel: true })` stops a running background job. Its children are
+  aborted and the job is reported as `cancelled`; it does not come back as `completed` when
+  the last child returns. A background job is deliberately not tied to the tool call's
+  signal, because it outlives that call (Q77).
+
+### Changed
+- `timeoutMs` has no default. A run is bounded by its token and cost ceilings, not by a
+  clock; pass `timeoutMs` when you want a deadline (Q76).
+
 ## [0.4.0] — 2026-12-20
 
 ### Added

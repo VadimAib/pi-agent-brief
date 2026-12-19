@@ -178,7 +178,7 @@ export function summarizeRuns(records: readonly RunRecord[]): RunSummary {
 
 export const JOB_RECORD = "agent-brief:job";
 
-export type JobStatus = "running" | "completed" | "failed" | "interrupted";
+export type JobStatus = "running" | "completed" | "failed" | "interrupted" | "cancelled";
 
 /**
  * A background job's durable trace (Q72). Deliberately metadata only: the digest can reach
@@ -196,7 +196,7 @@ export interface JobRecord {
   at: number;
 }
 
-const JOB_STATUSES: readonly JobStatus[] = ["running", "completed", "failed", "interrupted"];
+const JOB_STATUSES: readonly JobStatus[] = ["running", "completed", "failed", "interrupted", "cancelled"];
 
 export function appendJob(sink: RecordSink, record: JobRecord): void {
   sink.appendEntry(JOB_RECORD, record);

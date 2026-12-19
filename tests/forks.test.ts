@@ -271,6 +271,50 @@ describe("F30 — background mode", () => {
     expect(failed.isError).toBe(true);
     expect(failed.content[0].text).toContain("boom");
   });
+
+  it("cancel aborts the running child through its signal (Q77)", async () => {
+    const { tool } = await setup();
+    let seen: AbortSignal | undefined;
+    let release: (() => void) | undefined;
+    mocks.runChild.mockImplementation(async (request: RunRequest) => {
+      seen = request.signal;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+        request.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { ...outcome("stopped"), status: "aborted" as const };
+    });
+
+    const start = await tool().execute("call-1", { task: "x", background: true }, undefined, undefined, ctx);
+    const jobId = start.structuredContent!.jobId;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const resultTool = tool("brief-result");
+    const cancelled = await resultTool.execute("call-2", { jobId, cancel: true }, undefined, undefined, ctx);
+    expect(cancelled.structuredContent).toMatchObject({ jobId, status: "cancelled" });
+    expect(seen?.aborted).toBe(true);
+
+    // The job must not come back as completed when its last child finally returns.
+    release?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const after = await resultTool.execute("call-3", { jobId }, undefined, undefined, ctx);
+    expect(after.isError).toBe(true);
+    expect(after.content[0].text).toContain("was cancelled");
+  });
+
+  it("cancel refuses a job that is not running", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+
+    const start = await tool().execute("call-1", { task: "x", background: true }, undefined, undefined, ctx);
+    const jobId = start.structuredContent!.jobId;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const resultTool = tool("brief-result");
+    const refused = await resultTool.execute("call-2", { jobId, cancel: true }, undefined, undefined, ctx);
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain("is not running (completed)");
+  });
 });
 
 describe("F4 / F6 / F9 — features the source does not contain", () => {
