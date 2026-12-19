@@ -1,0 +1,341 @@
+/**
+ * runner.test.ts — argument building, the rules handoff, and the run loop against a fake
+ * client. The run-loop cases are the ones that matter: usage is accumulated on
+ * `message_end`, and the budget has to fire *during* the run.
+ */
+
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AgentConfig } from "../src/agents.ts";
+import { emptyBudget, type BudgetScope } from "../src/budget.ts";
+import {
+  RULES_ENV,
+  RULES_VERSION,
+  WRAP_UP_MESSAGE,
+  assistantUsage,
+  buildArgs,
+  composePrompt,
+  readRulesFile,
+  runChild,
+  writeRulesFile,
+  type ChildClient,
+  type ChildStats,
+} from "../src/runner.ts";
+
+const scratch: string[] = [];
+afterEach(() => {
+  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function agent(extra: Partial<AgentConfig> = {}): AgentConfig {
+  return {
+    name: "worker",
+    description: "w",
+    promptMode: "replace",
+    extensions: true,
+    skills: true,
+    systemPrompt: "You are a worker.",
+    source: "project",
+    filePath: "/agents/worker.md",
+    ...extra,
+  };
+}
+
+function messageEnd(input: number, output: number, cost?: number): unknown {
+  return {
+    type: "message_end",
+    message: {
+      role: "assistant",
+      usage: {
+        input,
+        output,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: input + output,
+        ...(cost === undefined ? {} : { cost: { total: cost, totalFromProvider: true } }),
+      },
+    },
+  };
+}
+
+interface FakeClient extends ChildClient {
+  prompts: string[];
+  followUps: string[];
+  abortCount: number;
+  startCount: number;
+  stopCount: number;
+}
+
+function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
+  const listeners: Array<(event: unknown) => void> = [];
+  const client: FakeClient = {
+    prompts: [],
+    followUps: [],
+    abortCount: 0,
+    startCount: 0,
+    stopCount: 0,
+    async start() {
+      client.startCount += 1;
+    },
+    async stop() {
+      client.stopCount += 1;
+    },
+    onEvent(listener) {
+      listeners.push(listener);
+      return () => {
+        const index = listeners.indexOf(listener);
+        if (index >= 0) listeners.splice(index, 1);
+      };
+    },
+    getStderr: () => "",
+    async prompt(message) {
+      client.prompts.push(message);
+      for (const event of events) for (const listener of listeners) listener(event);
+    },
+    async followUp(message) {
+      client.followUps.push(message);
+    },
+    async abort() {
+      client.abortCount += 1;
+    },
+    async waitForIdle() {},
+    async getSessionStats() {
+      return { sessionFile: "/s.jsonl", tokens: { total: 0 }, cost: 0, contextUsage: { percent: 12 }, ...stats };
+    },
+    async getLastAssistantText() {
+      return "the digest";
+    },
+  };
+  return client;
+}
+
+const callLimits: BudgetScope = { maxTokens: 1000 };
+const sessionLimits: BudgetScope = { maxTokens: 1_000_000 };
+
+function request(client: ChildClient, extra: Record<string, unknown> = {}) {
+  return {
+    agent: agent(),
+    task: "do it",
+    cwd: "/project",
+    callLimits,
+    sessionLimits,
+    counter: { state: emptyBudget() },
+    client,
+    ...extra,
+  } as Parameters<typeof runChild>[0];
+}
+
+describe("buildArgs", () => {
+  it("passes the tool allowlist", () => {
+    expect(buildArgs(agent({ tools: ["read", "grep"] }))).toContain("--tools");
+    expect(buildArgs(agent({ tools: ["read", "grep"] }))).toContain("read,grep");
+  });
+
+  it("passes --no-tools for an empty allowlist", () => {
+    expect(buildArgs(agent({ tools: [] }))).toContain("--no-tools");
+  });
+
+  it("passes the exclusion list", () => {
+    const args = buildArgs(agent({ disallowedTools: ["bash"] }));
+    expect(args).toContain("--exclude-tools");
+    expect(args).toContain("bash");
+  });
+
+  it("appends or replaces the system prompt according to promptMode", () => {
+    expect(buildArgs(agent({ promptMode: "append" }))).toContain("--append-system-prompt");
+    expect(buildArgs(agent({ promptMode: "replace" }))).toContain("--system-prompt");
+  });
+
+  it("never passes --no-session, because resume and the envelope need a file (Q42)", () => {
+    expect(buildArgs(agent())).not.toContain("--no-session");
+  });
+
+  it("passes --extension so the child enforces the rules wherever the package lives", () => {
+    const args = buildArgs(agent(), "/pkg/index.ts");
+    expect(args).toContain("--extension");
+    expect(args).toContain("/pkg/index.ts");
+  });
+
+  it("omits --extension when no path is known", () => {
+    expect(buildArgs(agent())).not.toContain("--extension");
+  });
+
+  it("omits the prompt flags for an empty system prompt", () => {
+    expect(buildArgs(agent({ systemPrompt: "" }))).toEqual([]);
+  });
+});
+
+describe("composePrompt", () => {
+  it("puts skill pointers before the task", () => {
+    expect(composePrompt("do it", ["read /a before starting"])).toBe(
+      "read /a before starting\n\ndo it",
+    );
+  });
+
+  it("leaves the task alone when nothing is armed", () => {
+    expect(composePrompt("do it", [])).toBe("do it");
+  });
+});
+
+describe("assistantUsage", () => {
+  it("extracts usage from an assistant message_end", () => {
+    expect(assistantUsage(messageEnd(1, 2))).toMatchObject({ input: 1, output: 2 });
+  });
+
+  it("ignores every other event and every other role", () => {
+    expect(assistantUsage({ type: "turn_end" })).toBeUndefined();
+    expect(assistantUsage({ type: "message_end", message: { role: "user" } })).toBeUndefined();
+    expect(assistantUsage({ type: "message_end", message: { role: "assistant" } })).toBeUndefined();
+    expect(assistantUsage(null)).toBeUndefined();
+    expect(assistantUsage("nope")).toBeUndefined();
+  });
+});
+
+describe("writeRulesFile / readRulesFile", () => {
+  it("round-trips the rules and names them through the environment", () => {
+    const rules = [{ action: "*", resource: "*", effect: "deny" as const }];
+    const handoff = writeRulesFile(rules, "/project");
+    scratch.push(join(handoff.path, ".."));
+    expect(handoff.env[RULES_ENV]).toBe(handoff.path);
+    const read = readRulesFile(handoff.env[RULES_ENV]);
+    expect(read).toEqual({ file: { version: RULES_VERSION, cwd: "/project", rules } });
+    handoff.cleanup();
+  });
+
+  it("returns undefined when the variable is not set", () => {
+    expect(readRulesFile(undefined)).toBeUndefined();
+    expect(readRulesFile("")).toBeUndefined();
+  });
+
+  it("reports a missing file instead of running with no rules", () => {
+    const read = readRulesFile(join(tmpdir(), "pi-agent-brief-does-not-exist.json"));
+    expect("error" in (read ?? {})).toBe(true);
+  });
+
+  it("reports invalid JSON", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-rules-"));
+    scratch.push(dir);
+    const path = join(dir, "rules.json");
+    require("node:fs").writeFileSync(path, "{not json", "utf-8");
+    expect("error" in (readRulesFile(path) ?? {})).toBe(true);
+  });
+
+  it("reports a version mismatch", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-rules-"));
+    scratch.push(dir);
+    const path = join(dir, "rules.json");
+    require("node:fs").writeFileSync(path, JSON.stringify({ version: 99, cwd: "/p", rules: [] }), "utf-8");
+    const read = readRulesFile(path);
+    expect("error" in read! && read.error).toContain("version 99");
+  });
+
+  it("reports an invalid rule inside a valid file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-rules-"));
+    scratch.push(dir);
+    const path = join(dir, "rules.json");
+    require("node:fs").writeFileSync(
+      path,
+      JSON.stringify({ version: RULES_VERSION, cwd: "/p", rules: [{ action: "*", resource: "*", effect: "ask" }] }),
+      "utf-8",
+    );
+    const read = readRulesFile(path);
+    expect("error" in read! && read.error).toContain('"ask"');
+  });
+
+  it("writes a file the child can read without the parent's memory", () => {
+    const handoff = writeRulesFile([], "/project");
+    scratch.push(join(handoff.path, ".."));
+    expect(JSON.parse(readFileSync(handoff.path, "utf-8"))).toEqual({
+      version: RULES_VERSION,
+      cwd: "/project",
+      rules: [],
+    });
+    handoff.cleanup();
+  });
+});
+
+describe("runChild", () => {
+  it("accumulates usage and reports this call's tokens, not the session's", async () => {
+    const client = fakeClient([messageEnd(100, 50), messageEnd(200, 50)]);
+    const counter = { state: { ...emptyBudget(), tokens: 5000, turns: 9 } };
+    const result = await runChild(request(client, { counter }));
+    expect(result.tokens).toBe(400);
+    expect(result.status).toBe("ok");
+    expect(result.text).toBe("the digest");
+    expect(counter.state.tokens).toBe(5400);
+  });
+
+  it("starts and stops the client exactly once", async () => {
+    const client = fakeClient([]);
+    await runChild(request(client));
+    expect(client.startCount).toBe(1);
+    expect(client.stopCount).toBe(1);
+  });
+
+  it("sends one wrap-up follow-up when the soft limit fires", async () => {
+    const client = fakeClient([messageEnd(600, 600)]);
+    const result = await runChild(request(client));
+    expect(client.followUps).toEqual([WRAP_UP_MESSAGE]);
+    expect(client.abortCount).toBe(0);
+    expect(result.status).toBe("ok");
+    expect(result.budgetReason).toContain("wrapping up at the next turn boundary");
+  });
+
+  it("aborts when the ceiling is still exceeded one turn later", async () => {
+    const client = fakeClient([messageEnd(600, 600), messageEnd(600, 600)]);
+    const result = await runChild(request(client));
+    expect(client.abortCount).toBe(1);
+    expect(result.status).toBe("aborted");
+    expect(result.budgetReason).toContain("still over after the grace turn");
+  });
+
+  it("reports a timeout and aborts", async () => {
+    const client = fakeClient([]);
+    client.waitForIdle = () => new Promise(() => {});
+    const result = await runChild(request(client, { timeoutMs: 10 }));
+    expect(result.status).toBe("timeout");
+    expect(client.abortCount).toBe(1);
+  });
+
+  it("reports a start failure as an error and still stops the client", async () => {
+    const client = fakeClient([]);
+    client.start = async () => {
+      throw new Error("spawn failed");
+    };
+    const result = await runChild(request(client));
+    expect(result.status).toBe("error");
+    expect(result.text).toBe("spawn failed");
+    expect(client.stopCount).toBe(1);
+  });
+
+  it("survives a stop failure without masking the outcome", async () => {
+    const client = fakeClient([]);
+    client.stop = async () => {
+      throw new Error("already gone");
+    };
+    const result = await runChild(request(client));
+    expect(result.status).toBe("ok");
+  });
+
+  it("counts the session ceiling as well as the call ceiling", async () => {
+    const client = fakeClient([messageEnd(600, 600)]);
+    const counter = { state: { ...emptyBudget(), tokens: 999_900 } };
+    const result = await runChild(
+      request(client, {
+        counter,
+        callLimits: { maxTokens: 1_000_000 },
+        sessionLimits: { maxTokens: 1_000_000 },
+      }),
+    );
+    expect(client.followUps).toEqual([WRAP_UP_MESSAGE]);
+    expect(result.budgetReason).toContain("tokens 1001100 > maxTokens 1000000");
+  });
+
+  it("passes skill pointers ahead of the task", async () => {
+    const client = fakeClient([]);
+    await runChild(request(client, { skillPointers: ["read /s before starting"] }));
+    expect(client.prompts[0]).toBe("read /s before starting\n\ndo it");
+  });
+});

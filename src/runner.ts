@@ -1,0 +1,325 @@
+/**
+ * runner.ts — the only module allowed to touch `RpcClient` or a child process.
+ *
+ * Everything here is about one child run: build the CLI arguments, hand the permission
+ * rules across the process boundary, spawn, prompt, accumulate usage, stop on the budget,
+ * and come back with exact numbers. Nothing here formats output or validates a mode.
+ *
+ * Two decisions are recorded here rather than in the spec:
+ *
+ *   - **A session file, not `--no-session`** (Q42). `resume` after a timeout (Q27) and the
+ *     envelope's session path (Q28) both need a file to point at. The cost is files
+ *     accumulating under the session directory, which is the cheaper loss.
+ *   - **Rules cross as a temp file plus an environment variable** (Q43). A file is
+ *     inspectable after a crash and cannot hit an argument-length limit; the variable
+ *     carries only the path. A variable that is set but unreadable is an error, never
+ *     "no rules" — silently dropping the rules would be the worst possible failure.
+ */
+
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentConfig } from "./agents.ts";
+import { emptyBudget, recordUsage, type BudgetScope, type BudgetState, type UsageLike } from "./budget.ts";
+import { parsePermissionRules, type PermissionRule } from "./permissions.ts";
+import type { BriefStatus } from "./result.ts";
+
+export const RULES_ENV = "PI_AGENT_BRIEF_RULES";
+export const RULES_FILE = "rules.json";
+export const RULES_VERSION = 1;
+
+/** Sent as a follow-up at the turn boundary when the soft limit fires (Q34). */
+export const WRAP_UP_MESSAGE =
+  "Budget ceiling reached. Wrap up now: summarise what you have and stop. Do not start new work.";
+
+export interface RulesFile {
+  version: number;
+  cwd: string;
+  rules: PermissionRule[];
+}
+
+export interface RulesHandoff {
+  path: string;
+  env: Record<string, string>;
+  cleanup: () => void;
+}
+
+/** Write the rules where the child can read them, and return the variable that names them. */
+export function writeRulesFile(rules: readonly PermissionRule[], cwd: string): RulesHandoff {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-"));
+  const path = join(dir, RULES_FILE);
+  const file: RulesFile = { version: RULES_VERSION, cwd, rules: [...rules] };
+  writeFileSync(path, JSON.stringify(file), "utf-8");
+  return {
+    path,
+    env: { [RULES_ENV]: path },
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+/**
+ * Read the rules on the child side. `undefined` means the variable was not set, which is
+ * the normal case for a child that was not started by `brief`.
+ */
+export function readRulesFile(
+  path: string | undefined,
+): { file: RulesFile } | { error: string } | undefined {
+  if (path === undefined || path === "") return undefined;
+
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf-8");
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { error: `cannot read permission rules at ${path}: ${reason}` };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { error: `permission rules at ${path} are not valid JSON: ${reason}` };
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { error: `permission rules at ${path} must be an object` };
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.version !== RULES_VERSION) {
+    return {
+      error: `permission rules at ${path} have version ${String(record.version)}, expected ${RULES_VERSION}`,
+    };
+  }
+  if (typeof record.cwd !== "string" || record.cwd === "") {
+    return { error: `permission rules at ${path} must carry a cwd` };
+  }
+
+  const rules = parsePermissionRules(record.rules);
+  if (typeof rules === "string") return { error: `permission rules at ${path}: ${rules}` };
+  return { file: { version: RULES_VERSION, cwd: record.cwd, rules } };
+}
+
+/** The slice of `RpcClient` this module uses. Narrow on purpose, so a harness can fake it. */
+export interface ChildClient {
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  onEvent(listener: (event: unknown) => void): () => void;
+  getStderr(): string;
+  prompt(message: string): Promise<unknown>;
+  followUp(message: string): Promise<unknown>;
+  abort(): Promise<void>;
+  waitForIdle(timeout?: number): Promise<void>;
+  getSessionStats(): Promise<ChildStats>;
+  getLastAssistantText(): Promise<string | null>;
+}
+
+export interface ChildStats {
+  sessionFile?: string;
+  tokens?: { total?: number };
+  cost?: number;
+  contextUsage?: { percent?: number | null } | null;
+}
+
+/**
+ * The coarse level of enforcement (Q17): filter the tool list before the child starts.
+ *
+ * `extensionPath` makes the child load *this* extension explicitly. Without it the child
+ * would only enforce the permission rules if the package happened to be installed
+ * globally, which is open decision 4 in `API-NOTES.md` — a silent no-op is the worst
+ * possible failure for a permission system, so the path is passed rather than assumed.
+ *
+ * `--no-session` is deliberately absent — see Q42.
+ */
+export function buildArgs(agent: AgentConfig, extensionPath?: string): string[] {
+  const args: string[] = [];
+
+  if (extensionPath !== undefined) args.push("--extension", extensionPath);
+  if (agent.tools !== undefined) {
+    if (agent.tools.length === 0) args.push("--no-tools");
+    else args.push("--tools", agent.tools.join(","));
+  }
+  if (agent.disallowedTools !== undefined && agent.disallowedTools.length > 0) {
+    args.push("--exclude-tools", agent.disallowedTools.join(","));
+  }
+  if (agent.systemPrompt !== "") {
+    const flag = agent.promptMode === "append" ? "--append-system-prompt" : "--system-prompt";
+    args.push(flag, agent.systemPrompt);
+  }
+
+  return args;
+}
+
+/** Skill pointers go first, so the child reads the checklist before it reads the task. */
+export function composePrompt(task: string, pointers: readonly string[]): string {
+  return pointers.length === 0 ? task : `${pointers.join("\n")}\n\n${task}`;
+}
+
+/** Pull usage out of a `message_end` for an assistant message, and nothing else. */
+export function assistantUsage(event: unknown): UsageLike | undefined {
+  if (typeof event !== "object" || event === null) return undefined;
+  const record = event as { type?: unknown; message?: unknown };
+  if (record.type !== "message_end") return undefined;
+  const message = record.message;
+  if (typeof message !== "object" || message === null) return undefined;
+  const fields = message as { role?: unknown; usage?: unknown };
+  if (fields.role !== "assistant") return undefined;
+  if (typeof fields.usage !== "object" || fields.usage === null) return undefined;
+  return fields.usage as UsageLike;
+}
+
+async function raceTimeout<T>(
+  promise: Promise<T>,
+  ms: number | undefined,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  if (ms === undefined) return { timedOut: false, value: await promise };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ timedOut: true }>((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), ms);
+  });
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ timedOut: false as const, value })),
+      timeout,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export interface RunRequest {
+  agent: AgentConfig;
+  task: string;
+  cwd: string;
+  /** Per-call ceiling. */
+  callLimits: BudgetScope;
+  /** Per-session ceiling. */
+  sessionLimits: BudgetScope;
+  /**
+   * Shared by reference, not by value: `tasks[]` runs four children at once, and a copy
+   * per run would let each one spend the whole session budget independently.
+   */
+  counter: SessionCounter;
+  timeoutMs?: number;
+  client: ChildClient;
+  skillPointers?: readonly string[];
+}
+
+/** The session accumulator, mutable so concurrent runs share one ceiling. */
+export interface SessionCounter {
+  state: BudgetState;
+}
+
+export interface RunOutcome {
+  status: BriefStatus;
+  text: string;
+  /** Tokens spent by *this* call, not by the session. */
+  tokens: number;
+  cost: number | undefined;
+  contextPercent: number | undefined;
+  sessionFile: string | undefined;
+  stderr: string;
+  /** Set when the budget, not the agent, ended the run. */
+  budgetReason?: string;
+}
+
+const SEVERITY = { ok: 0, "wrap-up": 1, abort: 2 } as const;
+
+function worse(
+  a: "ok" | "wrap-up" | "abort",
+  b: "ok" | "wrap-up" | "abort",
+): "ok" | "wrap-up" | "abort" {
+  return SEVERITY[a] >= SEVERITY[b] ? a : b;
+}
+
+/**
+ * Run one child to completion, a timeout, or the budget.
+ *
+ * Usage is accumulated on `message_end` rather than read from `getSessionStats()` at the
+ * end, because the ceiling has to fire *during* the run — a ceiling checked after the fact
+ * is a report, not a limit. Two accumulators run side by side: one for this call, one for
+ * the session, and the more severe verdict wins.
+ */
+export async function runChild(request: RunRequest): Promise<RunOutcome> {
+  const { client, callLimits, sessionLimits, counter } = request;
+  let call = emptyBudget();
+  // Widened to `string` on purpose: the value is assigned from an event callback, which
+  // control-flow analysis cannot see, so a union annotation would be narrowed to "ok" and
+  // the `abort` comparison below would be reported as impossible.
+  let budgetVerdict = "ok";
+  let budgetReason: string | undefined;
+  let wrappedUp = false;
+  let aborted = false;
+
+  const unsubscribe = client.onEvent((event) => {
+    const usage = assistantUsage(event);
+    if (usage === undefined) return;
+
+    const callResult = recordUsage(call, usage, callLimits);
+    call = callResult.state;
+    const sessionResult = recordUsage(counter.state, usage, sessionLimits);
+    counter.state = sessionResult.state;
+
+    const verdict = worse(callResult.verdict, sessionResult.verdict);
+    if (verdict === "ok") return;
+    budgetVerdict = verdict;
+    budgetReason = callResult.verdict === verdict ? callResult.reason : sessionResult.reason;
+
+    if (verdict === "wrap-up" && !wrappedUp) {
+      wrappedUp = true;
+      void client.followUp(WRAP_UP_MESSAGE);
+    }
+    if (verdict === "abort" && !aborted) {
+      aborted = true;
+      void client.abort();
+    }
+  });
+
+  let timedOut = false;
+  let text = "";
+  let stats: ChildStats | undefined;
+  let stderr = "";
+  let failure: string | undefined;
+
+  try {
+    await client.start();
+    await client.prompt(composePrompt(request.task, request.skillPointers ?? []));
+    const waited = await raceTimeout(client.waitForIdle(), request.timeoutMs);
+    if (waited.timedOut) {
+      timedOut = true;
+      await client.abort();
+    }
+    stats = await client.getSessionStats();
+    text = (await client.getLastAssistantText()) ?? "";
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error);
+  } finally {
+    stderr = client.getStderr();
+    unsubscribe();
+    try {
+      await client.stop();
+    } catch {
+      // The child is already gone; a stop failure must not mask the real outcome.
+    }
+  }
+
+  const status: BriefStatus = failure !== undefined
+    ? "error"
+    : timedOut
+      ? "timeout"
+      : budgetVerdict === "abort"
+        ? "aborted"
+        : "ok";
+
+  const outcome: RunOutcome = {
+    status,
+    text: failure ?? text,
+    tokens: call.tokens,
+    cost: call.cost,
+    contextPercent: stats?.contextUsage?.percent ?? undefined,
+    sessionFile: stats?.sessionFile,
+    stderr,
+  };
+  if (budgetReason !== undefined) outcome.budgetReason = budgetReason;
+  return outcome;
+}

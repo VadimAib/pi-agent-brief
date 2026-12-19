@@ -1,0 +1,401 @@
+#!/usr/bin/env node
+/**
+ * tests/harness.mjs — headless dispatch scenarios against a fake `RpcClient`.
+ *
+ * The thirteen scenarios listed in `.dev/ARCHITECTURE.md` "Testing". This is the
+ * `pi-bg-job` pattern: no test framework, no timers without work, one process, a results
+ * table, and a non-zero exit on the first failure.
+ *
+ * Run with `npm run test:harness`.
+ */
+
+import { emptyBudget } from "../src/budget.ts";
+import { evaluatePermission } from "../src/permissions.ts";
+import { appendBudget, restoreBudget } from "../src/records.ts";
+import { runChild } from "../src/runner.ts";
+import { planSkills } from "../src/skills.ts";
+import { MAX_CONCURRENT, MAX_STEPS, executePlan, planBrief } from "../src/tool.ts";
+
+// ---------------------------------------------------------------- fake RpcClient
+
+function messageEnd(input, output, cost) {
+  return {
+    type: "message_end",
+    message: {
+      role: "assistant",
+      usage: {
+        input,
+        output,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: input + output,
+        ...(cost === undefined ? {} : { cost: { total: cost, totalFromProvider: true } }),
+      },
+    },
+  };
+}
+
+/**
+ * A fake child. `state` is the observable side: what was prompted, what was followed up,
+ * how often it was aborted, and how many were in flight at once.
+ */
+function fakeClient(options = {}) {
+  const {
+    events = [],
+    text = "digest",
+    sessionFile = "/sessions/child.jsonl",
+    hang = false,
+    failStart = false,
+    delayMs = 0,
+    // Shared across every fake in a scenario: a per-client counter can never show overlap.
+    tracker = { inFlight: 0, peak: 0 },
+  } = options;
+
+  const listeners = [];
+  const state = {
+    prompts: [],
+    followUps: [],
+    aborts: 0,
+    starts: 0,
+    stops: 0,
+  };
+
+  const client = {
+    async start() {
+      state.starts += 1;
+      tracker.inFlight += 1;
+      tracker.peak = Math.max(tracker.peak, tracker.inFlight);
+      if (failStart) throw new Error("spawn failed");
+    },
+    async stop() {
+      state.stops += 1;
+      tracker.inFlight -= 1;
+    },
+    onEvent(listener) {
+      listeners.push(listener);
+      return () => {};
+    },
+    getStderr: () => "",
+    async prompt(message) {
+      state.prompts.push(message);
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      for (const event of events) for (const listener of listeners) listener(event);
+    },
+    async followUp(message) {
+      state.followUps.push(message);
+    },
+    async abort() {
+      state.aborts += 1;
+    },
+    async waitForIdle() {
+      if (hang) return new Promise(() => {});
+    },
+    async getSessionStats() {
+      return { sessionFile, tokens: { total: 0 }, cost: 0, contextUsage: { percent: 10 } };
+    },
+    async getLastAssistantText() {
+      return text;
+    },
+  };
+
+  return { client, state };
+}
+
+function agent(name, extra = {}) {
+  return {
+    name,
+    description: `${name} agent`,
+    promptMode: "replace",
+    extensions: true,
+    skills: true,
+    systemPrompt: "",
+    source: "project",
+    filePath: `/agents/${name}.md`,
+    ...extra,
+  };
+}
+
+function skill(name, manual = false) {
+  return {
+    name,
+    description: `${name} skill`,
+    filePath: `/skills/${name}/SKILL.md`,
+    baseDir: `/skills/${name}`,
+    sourceInfo: { source: "harness" },
+    disableModelInvocation: manual,
+  };
+}
+
+/** Build dispatch deps. `clients` is a queue of fakes, one per step. */
+function deps({ agents = [agent("worker")], clients = [], counter = { state: emptyBudget() }, sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent } = {}) {
+  let index = 0;
+  return {
+    cwd: "/project",
+    sessionLimits,
+    counter,
+    ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
+    resolveAgent: (name) => agents.find((entry) => entry.name === name),
+    skillPointers,
+    createClient: () => {
+      const next = clients[index] ?? fakeClient();
+      index += 1;
+      return next.client;
+    },
+    runChild,
+    now: () => 0,
+  };
+}
+
+// ---------------------------------------------------------------- assertions
+
+class Failure extends Error {}
+
+function assert(condition, message) {
+  if (!condition) throw new Failure(message);
+}
+
+function equal(actual, expected, what) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) throw new Failure(`${what}: expected ${e}, got ${a}`);
+}
+
+function includes(haystack, needle, what) {
+  if (typeof haystack !== "string" || !haystack.includes(needle)) {
+    throw new Failure(`${what}: expected to contain ${JSON.stringify(needle)}, got ${JSON.stringify(haystack)}`);
+  }
+}
+
+// ---------------------------------------------------------------- scenarios
+
+const scenarios = [];
+function scenario(name, run) {
+  scenarios.push({ name, run });
+}
+
+scenario("single", async () => {
+  const { client, state } = fakeClient({ events: [messageEnd(100, 50, 0.01)], text: "one digest" });
+  const planned = planBrief({ agent: "worker", task: "do one thing" });
+  assert("plan" in planned, "planBrief rejected a valid single call");
+
+  const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
+  equal(result.outcomes.length, 1, "outcome count");
+  equal(result.outcomes[0].status, "ok", "status");
+  equal(result.outcomes[0].text, "one digest", "text");
+  equal(result.outcomes[0].tokens, 150, "tokens");
+  equal(state.prompts, ["do one thing"], "prompt");
+  equal(state.starts, 1, "starts");
+  equal(state.stops, 1, "stops");
+});
+
+scenario("parallel", async () => {
+  const clients = [0, 1, 2].map((n) => fakeClient({ text: `digest ${n}` }));
+  const planned = planBrief({ tasks: [{ task: "a" }, { task: "b" }, { task: "c" }] });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const result = await executePlan(planned.plan, deps({ clients }));
+  equal(result.outcomes.map((o) => o.text), ["digest 0", "digest 1", "digest 2"], "order");
+  equal(clients.map((c) => c.state.starts), [1, 1, 1], "each child started once");
+});
+
+scenario("chain", async () => {
+  const clients = [fakeClient({ text: "step one output" }), fakeClient({ text: "step two output" })];
+  const planned = planBrief({ chain: [{ task: "first" }, { task: "second" }] });
+  assert("plan" in planned, "planBrief rejected a valid chain call");
+
+  const result = await executePlan(planned.plan, deps({ clients }));
+  equal(result.outcomes.length, 2, "outcome count");
+  includes(clients[1].state.prompts[0], "step one output", "second step sees the first output");
+  includes(clients[1].state.prompts[0], "second", "second step keeps its own task");
+});
+
+scenario("timeout", async () => {
+  const { client, state } = fakeClient({ hang: true, sessionFile: "/sessions/timed-out.jsonl" });
+  const planned = planBrief({ task: "slow", timeoutMs: 10 });
+  assert("plan" in planned, "planBrief rejected a valid timeout call");
+
+  const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
+  equal(result.outcomes[0].status, "timeout", "status");
+  equal(state.aborts, 1, "aborted once");
+  equal(state.stops, 1, "stopped once");
+});
+
+scenario("resume", async () => {
+  // A timeout must leave a session file behind, or `resume` has nothing to point at (Q27).
+  const { client, state } = fakeClient({ hang: true, sessionFile: "/sessions/keep-me.jsonl" });
+  const planned = planBrief({ task: "slow", timeoutMs: 10 });
+  assert("plan" in planned, "planBrief rejected a valid timeout call");
+
+  const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
+  equal(result.outcomes[0].sessionFile, "/sessions/keep-me.jsonl", "session file survives a timeout");
+});
+
+scenario("permission denial", async () => {
+  const rules = [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "read", resource: "src/**", effect: "allow" },
+  ];
+  const allowed = evaluatePermission(rules, { action: "read", resource: "src/a.ts", kind: "path", cwd: "/project" });
+  const denied = evaluatePermission(rules, { action: "read", resource: "/etc/passwd", kind: "path", cwd: "/project" });
+  const command = evaluatePermission(rules, { action: "bash", resource: "git status", kind: "command", cwd: "/project" });
+
+  equal(allowed.effect, "allow", "src/a.ts is allowed");
+  equal(denied.effect, "deny", "/etc/passwd is denied");
+  equal(command.effect, "deny", "bash is denied by the catch-all");
+});
+
+scenario("unknown agent", async () => {
+  const planned = planBrief({ agent: "ghost", task: "x" });
+  assert("plan" in planned, "planBrief rejected a valid call");
+
+  const result = await executePlan(planned.plan, deps({ agents: [agent("worker")] }));
+  equal(result.outcomes[0].status, "error", "status");
+  includes(result.outcomes[0].text, 'unknown agent "ghost"', "message");
+});
+
+scenario("unknown skill", async () => {
+  const plan = planSkills([skill("review")], ["nope"], undefined, "");
+  equal(plan.missing, ["nope"], "missing");
+  equal(plan.armed, [], "armed");
+});
+
+scenario("manual skill without a mention", async () => {
+  const available = [skill("sec-audit", true)];
+  const silent = planSkills(available, ["sec-audit"], undefined, "just review it");
+  const mentioned = planSkills(available, ["sec-audit"], undefined, "please run sec-audit");
+
+  equal(silent.unmentioned, ["sec-audit"], "unmentioned");
+  equal(silent.pointers, [], "nothing injected for an unmentioned manual skill");
+  equal(mentioned.armed, ["sec-audit"], "armed once mentioned");
+});
+
+scenario("empty tasks[]", async () => {
+  const planned = planBrief({ tasks: [] });
+  assert("error" in planned, "planBrief accepted an empty tasks[]");
+  equal(planned.error, '"tasks" must not be empty', "message");
+});
+
+scenario("concurrency ceiling", async () => {
+  const tracker = { inFlight: 0, peak: 0 };
+  const reader = agent("worker", { tools: ["read", "glob", "grep", "ls"] });
+  const clients = Array.from({ length: MAX_STEPS }, () => fakeClient({ delayMs: 5, tracker }));
+  const planned = planBrief({ tasks: Array.from({ length: MAX_STEPS }, (_, i) => ({ task: `t${i}` })) });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const result = await executePlan(planned.plan, deps({ agents: [reader], clients }));
+  equal(result.outcomes.length, MAX_STEPS, "every step ran");
+  assert(tracker.peak <= MAX_CONCURRENT, `peak concurrency ${tracker.peak} exceeded ${MAX_CONCURRENT}`);
+  assert(tracker.peak > 1, `peak concurrency ${tracker.peak} never overlapped, so the pool is not parallel`);
+  equal(tracker.inFlight, 0, "every child was stopped");
+});
+
+scenario("configurable concurrency", async () => {
+  // `maxConcurrent` (Q10=b, Q21=d): the pool respects the configured limit, not the constant.
+  const tracker = { inFlight: 0, peak: 0 };
+  // Use "worker" as the agent name since tasks default to "worker"
+  const worker = agent("worker", { tools: ["read", "glob", "grep", "ls"] });
+  const clients = Array.from({ length: MAX_STEPS }, () => fakeClient({ delayMs: 5, tracker }));
+  const planned = planBrief({ tasks: Array.from({ length: MAX_STEPS }, (_, i) => ({ task: `t${i}` })) });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const result = await executePlan(planned.plan, deps({ agents: [worker], clients, maxConcurrent: 2 }));
+  equal(result.outcomes.length, MAX_STEPS, "every step ran");
+  assert(tracker.peak <= 2, `peak concurrency ${tracker.peak} exceeded the configured 2`);
+  assert(tracker.peak > 1, `peak concurrency ${tracker.peak} did not reach the configured 2`);
+  equal(tracker.inFlight, 0, "every child was stopped");
+});
+
+scenario("budget exhaustion", async () => {
+  const { client, state } = fakeClient({ events: [messageEnd(600, 600), messageEnd(600, 600)] });
+  const planned = planBrief({ task: "spend it all" });
+  assert("plan" in planned, "planBrief rejected a valid call");
+
+  const counter = { state: emptyBudget() };
+  const result = await executePlan(
+    planned.plan,
+    deps({ clients: [{ client, state }], counter, sessionLimits: { maxTokens: 1000 } }),
+  );
+  equal(result.outcomes[0].status, "aborted", "status");
+  equal(state.followUps.length, 1, "one wrap-up");
+  equal(state.aborts, 1, "aborted once");
+  assert(counter.state.tokens > 1000, "the session counter recorded the overshoot");
+});
+
+scenario("session restore", async () => {
+  // A restored over-budget session must refuse to start, not silently reset to zero.
+  const spent = { tokens: 2_000_000, cost: 0, costBasis: "billed", turns: 5, overSinceTurn: 1 };
+  const entries = [];
+  appendBudget({ appendUsage() {}, appendEntry: (type, data) => entries.push({ type, data }) }, spent);
+
+  const restored = restoreBudget(entries.map((entry) => ({ type: "custom", customType: entry.type, data: entry.data })));
+  assert("state" in restored, "restoreBudget rejected a valid record");
+  equal(restored.state.tokens, spent.tokens, "restored tokens");
+
+  const { client, state } = fakeClient();
+  const planned = planBrief({ task: "should not run" });
+  assert("plan" in planned, "planBrief rejected a valid call");
+
+  const result = await executePlan(
+    planned.plan,
+    deps({ clients: [{ client, state }], counter: { state: restored.state } }),
+  );
+  assert(result.refused !== undefined, "an exhausted session was allowed to start");
+  includes(result.refused, "session budget exhausted", "refusal message");
+  equal(state.starts, 0, "no child was spawned");
+});
+
+scenario("writer serialization", async () => {
+  // Two writer steps in tasks[] must not overlap; the mutex serializes them.
+  const tracker = { inFlight: 0, peak: 0 };
+  const writerAgent = agent("writer", { tools: ["write", "read"] });
+  const clients = [
+    fakeClient({ delayMs: 5, tracker, text: "writer 1 done" }),
+    fakeClient({ delayMs: 5, tracker, text: "writer 2 done" }),
+  ];
+  const planned = planBrief({ tasks: [{ agent: "writer", task: "a" }, { agent: "writer", task: "b" }] });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const result = await executePlan(planned.plan, deps({ agents: [writerAgent], clients }));
+  equal(result.outcomes.length, 2, "both writer steps ran");
+  assert(tracker.peak <= 1, `writer steps overlapped: peak ${tracker.peak} > 1`);
+});
+
+// Non-writers keep full concurrency.
+scenario("non-writer concurrency", async () => {
+  const tracker = { inFlight: 0, peak: 0 };
+  const clients = [
+    fakeClient({ delayMs: 5, tracker, text: "reader 1 done" }),
+    fakeClient({ delayMs: 5, tracker, text: "reader 2 done" }),
+  ];
+  const readerAgent = agent("reader", { tools: ["read", "glob"] });
+  const planned = planBrief({ tasks: [{ agent: "reader", task: "a" }, { agent: "reader", task: "b" }] });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const result = await executePlan(planned.plan, deps({ agents: [readerAgent], clients }));
+  equal(result.outcomes.length, 2, "both reader steps ran");
+  assert(tracker.peak > 1, `reader steps did not overlap: peak ${tracker.peak}`);
+});
+
+// ---------------------------------------------------------------- runner
+
+const results = [];
+let failed = 0;
+
+for (const { name, run } of scenarios) {
+  try {
+    await run();
+    results.push({ name, ok: true, detail: "" });
+  } catch (error) {
+    failed += 1;
+    const detail = error instanceof Failure ? error.message : `${error?.name ?? "Error"}: ${error?.message ?? error}`;
+    results.push({ name, ok: false, detail });
+  }
+}
+
+console.log("\n--- Results ---");
+for (const { name, ok, detail } of results) {
+  console.log(`${ok ? "  PASS" : "  FAIL"} ${name}${detail ? ` - ${detail}` : ""}`);
+}
+console.log(`\n${results.filter((r) => r.ok).length}/${results.length} scenarios passed`);
+
+if (failed > 0) process.exit(1);

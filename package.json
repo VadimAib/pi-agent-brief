@@ -1,0 +1,60 @@
+{
+  "name": "pi-agent-brief",
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Subagent delegation with a hard cost ceiling: brief an isolated agent, get a bounded digest back.",
+  "license": "MIT",
+  "author": "Bia <tribebia@gmail.com>",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VadimAib/pi-agent-brief.git"
+  },
+  "homepage": "https://github.com/VadimAib/pi-agent-brief#readme",
+  "bugs": {
+    "url": "https://github.com/VadimAib/pi-agent-brief/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "subagent",
+    "delegation",
+    "budget"
+  ],
+  "files": [
+    "index.ts",
+    "src/",
+    "agents/",
+    "prompts/",
+    "skills/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:harness": "node tests/harness.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "^22.19.0",
+    "typebox": "1.3.27",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.0"
+  }
+}

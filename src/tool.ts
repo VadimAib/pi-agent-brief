@@ -1,0 +1,363 @@
+/**
+ * tool.ts — schema, mode validation, dispatch. It never spawns a process itself: the
+ * `runChild` it calls is injected, so the whole dispatch path can be exercised against a
+ * fake client.
+ *
+ * Three modes, exactly one per call:
+ *
+ *   `task`   one child.
+ *   `tasks`  up to 8 children, 4 at a time (Q10: 4 x 50 KB is a predictable bound).
+ *   `chain`  sequential; each step sees the previous step's text.
+ *
+ * Validation is the widest surface in the project, so every rejection has its own message
+ * and its own test. A mode that silently degrades is worse than one that refuses.
+ */
+
+import type { AgentConfig } from "./agents.ts";
+import {
+  DEFAULT_CALL_BUDGET,
+  checkSessionBudget,
+  resolveBudget,
+  type BudgetScope,
+  type BudgetState,
+} from "./budget.ts";
+import type { BriefOutcome } from "./result.ts";
+import {
+  runChild,
+  type ChildClient,
+  type RunOutcome,
+  type RunRequest,
+  type SessionCounter,
+} from "./runner.ts";
+
+export type BriefMode = "single" | "tasks" | "chain";
+
+/** Four at a time, eight per call (Q10). */
+export const MAX_CONCURRENT = 4;
+export const MAX_STEPS = 8;
+
+/** CLI flag for the concurrency limit (Q10=b, Q21=d). */
+export const MAX_CONCURRENT_FLAG = "brief-max-concurrent";
+
+/**
+ * Mutex serializing writer steps in `tasks[]` mode. Two children holding `write`/`edit`/`bash`
+ * can race in one tree; this guarantees writer steps never overlap while non-writer steps keep
+ * full concurrency. A promise chain: each writer waits for the previous one's promise. Because
+ * the read-update of `writerLock` is synchronous (no `await` between them) and JavaScript is
+ * single-threaded, the handoff is atomic — no two writers can observe the same `previous`.
+ */
+let writerLock: Promise<RunOutcome | undefined> = Promise.resolve(undefined);
+
+/** True when an agent could write to the filesystem: no tool restriction, or write/edit/bash present. */
+function isWriterAgent(agent: AgentConfig): boolean {
+  const tools = agent.tools;
+  if (tools === undefined) return true;
+  return tools.includes("write") || tools.includes("edit") || tools.includes("bash");
+}
+
+export interface BriefStep {
+  agent: string;
+  task: string;
+  label: string;
+}
+
+export interface BriefPlan {
+  mode: BriefMode;
+  steps: BriefStep[];
+  skills?: string[];
+  maxTokens?: number;
+  maxCostUsd?: number;
+  timeoutMs?: number;
+}
+
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function nonNegative(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** Read one step object. `where` names the position, so the message points at the culprit. */
+function parseStep(
+  raw: unknown,
+  where: string,
+  index: number,
+  defaultAgent: string,
+): { step: BriefStep } | { error: string } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { error: `${where} must be an object` };
+  }
+  const entry = raw as Record<string, unknown>;
+
+  const task = nonEmpty(entry.task);
+  if (task === undefined) return { error: `${where}.task must be a non-empty string` };
+
+  const agentRaw = entry.agent;
+  const agent = agentRaw === undefined ? defaultAgent : nonEmpty(agentRaw);
+  if (agent === undefined) return { error: `${where}.agent must be a non-empty string` };
+
+  const labelRaw = entry.label;
+  const label = labelRaw === undefined ? `${agent}-${index + 1}` : nonEmpty(labelRaw);
+  if (label === undefined) return { error: `${where}.label must be a non-empty string` };
+
+  return { step: { agent, task, label } };
+}
+
+function parseSteps(
+  raw: unknown,
+  field: "tasks" | "chain",
+  defaultAgent: string,
+): { steps: BriefStep[] } | { error: string } {
+  if (!Array.isArray(raw)) return { error: `"${field}" must be an array` };
+  if (raw.length === 0) return { error: `"${field}" must not be empty` };
+  if (raw.length > MAX_STEPS) {
+    return { error: `"${field}" holds ${raw.length} steps; the ceiling is ${MAX_STEPS}` };
+  }
+
+  const steps: BriefStep[] = [];
+  for (const [index, entry] of raw.entries()) {
+    const parsed = parseStep(entry, `${field}[${index}]`, index, defaultAgent);
+    if ("error" in parsed) return { error: parsed.error };
+    steps.push(parsed.step);
+  }
+  return { steps };
+}
+
+/**
+ * Validate the tool arguments and turn them into a plan. Pure: no agent lookup, no I/O.
+ *
+ * `defaultAgent` is the free-form path (Q30): `worker` carries no domain, so the role goes
+ * in `task`.
+ */
+export function planBrief(
+  input: unknown,
+  defaultAgent = "worker",
+): { plan: BriefPlan } | { error: string } {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return { error: "arguments must be an object" };
+  }
+  const args = input as Record<string, unknown>;
+
+  const present = (["task", "tasks", "chain"] as const).filter((key) => args[key] !== undefined);
+  if (present.length === 0) {
+    return { error: 'exactly one of "task", "tasks" or "chain" is required' };
+  }
+  if (present.length > 1) {
+    return { error: `"task", "tasks" and "chain" are mutually exclusive; got ${present.join(", ")}` };
+  }
+
+  const mode: BriefMode = present[0] === "task" ? "single" : present[0] === "tasks" ? "tasks" : "chain";
+
+  let steps: BriefStep[];
+  if (mode === "single") {
+    const task = nonEmpty(args.task);
+    if (task === undefined) return { error: '"task" must be a non-empty string' };
+    const agentRaw = args.agent;
+    const agent = agentRaw === undefined ? defaultAgent : nonEmpty(agentRaw);
+    if (agent === undefined) return { error: '"agent" must be a non-empty string' };
+    const labelRaw = args.label;
+    const label = labelRaw === undefined ? agent : nonEmpty(labelRaw);
+    if (label === undefined) return { error: '"label" must be a non-empty string' };
+    steps = [{ agent, task, label }];
+  } else {
+    const parsed = parseSteps(args[mode], mode, defaultAgent);
+    if ("error" in parsed) return { error: parsed.error };
+    steps = parsed.steps;
+  }
+
+  const plan: BriefPlan = { mode, steps };
+
+  if (args.skills !== undefined) {
+    if (!Array.isArray(args.skills)) return { error: '"skills" must be an array of skill names' };
+    const skills: string[] = [];
+    for (const [index, entry] of args.skills.entries()) {
+      const name = nonEmpty(entry);
+      if (name === undefined) return { error: `skills[${index}] must be a non-empty string` };
+      skills.push(name);
+    }
+    plan.skills = skills;
+  }
+
+  if (args.maxTokens !== undefined) {
+    const maxTokens = positiveInt(args.maxTokens);
+    if (maxTokens === undefined) return { error: '"maxTokens" must be a positive integer' };
+    plan.maxTokens = maxTokens;
+  }
+
+  if (args.maxCostUsd !== undefined) {
+    const maxCostUsd = nonNegative(args.maxCostUsd);
+    if (maxCostUsd === undefined) return { error: '"maxCostUsd" must be a non-negative number' };
+    plan.maxCostUsd = maxCostUsd;
+  }
+
+  if (args.timeoutMs !== undefined) {
+    const timeoutMs = positiveInt(args.timeoutMs);
+    if (timeoutMs === undefined) return { error: '"timeoutMs" must be a positive integer' };
+    plan.timeoutMs = timeoutMs;
+  }
+
+  return { plan };
+}
+
+/** Everything dispatch needs, injected so the harness can supply a fake client. */
+export interface DispatchDeps {
+  cwd: string;
+  /** Per-session ceiling. */
+  sessionLimits: BudgetScope;
+  /** Shared session accumulator. */
+  counter: SessionCounter;
+  /** Concurrency limit for `tasks[]`; defaults to `MAX_CONCURRENT`. Bounded by `MAX_STEPS`. */
+  maxConcurrent?: number;
+  resolveAgent(name: string): AgentConfig | undefined;
+  /** Pointer lines for the skills armed on this step. */
+  skillPointers(agent: AgentConfig, callSkills: readonly string[] | undefined): string[];
+  /** A fresh client per step: every step is its own child process. */
+  createClient(agent: AgentConfig): ChildClient;
+  runChild(request: RunRequest): Promise<RunOutcome>;
+  /** Injected so the record timestamp is not read from a clock inside a pure module. */
+  now(): number;
+}
+
+export interface ExecutionResult {
+  outcomes: BriefOutcome[];
+  /** Set when the session budget refused a step before it started. */
+  refused?: string;
+}
+
+function toOutcome(step: BriefStep, run: RunOutcome, maxTokens: number): BriefOutcome {
+  return {
+    label: step.label,
+    status: run.status,
+    tokens: run.tokens,
+    maxTokens,
+    cost: run.cost,
+    contextPercent: run.contextPercent,
+    sessionFile: run.sessionFile,
+    text: run.text,
+  };
+}
+
+/** Run `items` with at most `limit` in flight, preserving input order in the result. */
+async function pool<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+
+  async function lane(): Promise<void> {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index]!, index);
+    }
+  }
+
+  const lanes = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: lanes }, () => lane()));
+  return results;
+}
+
+/**
+ * Dispatch a plan.
+ *
+ * The session budget is checked before every step, not once per call: a `chain` that
+ * exhausts the budget on step two must not start step three (Q37).
+ */
+export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<ExecutionResult> {
+  const outcomes: BriefOutcome[] = [];
+
+  const refuse = (): string | undefined => {
+    const verdict = checkSessionBudget(deps.counter.state, deps.sessionLimits);
+    return verdict.allowed ? undefined : verdict.reason;
+  };
+
+  const runStep = async (step: BriefStep, task: string): Promise<BriefOutcome | { refused: string }> => {
+    const refusal = refuse();
+    if (refusal !== undefined) return { refused: refusal };
+
+    const agent = deps.resolveAgent(step.agent);
+    if (agent === undefined) {
+      return {
+        label: step.label,
+        status: "error",
+        tokens: 0,
+        maxTokens: 0,
+        cost: undefined,
+        contextPercent: undefined,
+        sessionFile: undefined,
+        text: `unknown agent "${step.agent}"`,
+      };
+    }
+
+    const callLimits = resolveBudget(
+      DEFAULT_CALL_BUDGET,
+      { maxTokens: agent.maxTokens, maxCostUsd: agent.maxCostUsd },
+      { maxTokens: plan.maxTokens, maxCostUsd: plan.maxCostUsd },
+    );
+
+    const runChildStep = async (): Promise<RunOutcome> => {
+      return deps.runChild({
+        agent,
+        task,
+        cwd: deps.cwd,
+        callLimits,
+        sessionLimits: deps.sessionLimits,
+        counter: deps.counter,
+        ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
+        client: deps.createClient(agent),
+        skillPointers: deps.skillPointers(agent, plan.skills),
+      });
+    };
+
+    // Serialize writer steps in tasks[] to prevent two children with write/edit/bash
+    // racing in the same tree (Q50). Non-writer steps keep full concurrency.
+    // `next` is captured locally: after the `await` below, other steps may have already
+    // advanced the module-level `writerLock`, so re-reading it would make every step
+    // await the newest chain and get the last step's outcome.
+    let run: RunOutcome;
+    if (isWriterAgent(agent)) {
+      const previous = writerLock;
+      const next = previous.then(runChildStep);
+      writerLock = next;
+      await previous;
+      run = await next;
+    } else {
+      run = await runChildStep();
+    }
+
+    return toOutcome(step, run, callLimits.maxTokens);
+  };
+
+  if (plan.mode === "chain") {
+    let previous = "";
+    for (const step of plan.steps) {
+      const task = previous === "" ? step.task : `${step.task}\n\nPrevious step output:\n${previous}`;
+      const result = await runStep(step, task);
+      if ("refused" in result) return { outcomes, refused: result.refused };
+      outcomes.push(result);
+      previous = result.text;
+    }
+    return { outcomes };
+  }
+
+  const results = await pool(plan.steps, deps.maxConcurrent ?? MAX_CONCURRENT, (step) => runStep(step, step.task));
+  for (const result of results) {
+    if ("refused" in result) return { outcomes, refused: result.refused };
+    outcomes.push(result);
+  }
+  return { outcomes };
+}
+
+/** Re-exported so `index.ts` does not need to know which module owns the accumulator. */
+export type { BudgetState, SessionCounter };
+
+/** Exported for testing: true when an agent could write to the filesystem. */
+export { isWriterAgent };

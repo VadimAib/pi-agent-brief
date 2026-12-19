@@ -1,0 +1,14 @@
+# local agent workspace
+.dev/
+AGENTS.md
+
+# dependencies
+node_modules/
+
+# secrets
+.env
+.env.*
+
+# logs and OS noise
+*.log
+.DS_Store
