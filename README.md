@@ -258,8 +258,8 @@ Defined in `src/permissions.ts`, not borrowed from a library:
 
 Widget, `steer`, workflow engine, fan-out over a list, iterate-until criterion, worktree
 management, nested delegation, model fallback chains, benchmark-informed model selection,
-and a `resume` viewer. Automated integration testing against a real Pi is deferred; one
-manual smoke run is recorded in the changelog. `temperature`/`seed` are forced on the
+and a `resume` viewer. Automated integration testing against a real Pi is deferred.
+`temperature`/`seed` are forced on the
 request, but whether a given provider honours them is outside this extension's control.
 
 `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree
