@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { briefOutputSchema, budgetLine, envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
+import { agentOutputSchema, budgetLine, envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
 
 function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
   return {
@@ -144,9 +144,9 @@ describe("formatResult", () => {
   });
 });
 
-describe("briefOutputSchema", () => {
+describe("agentOutputSchema", () => {
   it("declares every status the tool can return", () => {
-    const status = briefOutputSchema.properties.status as { anyOf: Array<{ const: string }> };
+    const status = agentOutputSchema.properties.status as { anyOf: Array<{ const: string }> };
     expect(status.anyOf.map((entry) => entry.const)).toEqual([
       "ok",
       "timeout",
@@ -158,15 +158,15 @@ describe("briefOutputSchema", () => {
   });
 
   it("requires the fields a codemode script branches on", () => {
-    expect(briefOutputSchema.required).toContain("status");
-    expect(briefOutputSchema.required).toContain("tokens");
-    expect(briefOutputSchema.required).toContain("cost");
+    expect(agentOutputSchema.required).toContain("status");
+    expect(agentOutputSchema.required).toContain("tokens");
+    expect(agentOutputSchema.required).toContain("cost");
   });
 });
 
-describe("briefOutputSchema: steps (Q64)", () => {
+describe("agentOutputSchema: steps (Q64)", () => {
   it("declares an optional steps array of the same shape", () => {
-    const steps = briefOutputSchema.properties.steps as { type: string; items: { properties: Record<string, unknown> } };
+    const steps = agentOutputSchema.properties.steps as { type: string; items: { properties: Record<string, unknown> } };
     expect(steps.type).toBe("array");
     expect(Object.keys(steps.items.properties)).toContain("label");
     expect(Object.keys(steps.items.properties)).toContain("status");
@@ -174,6 +174,6 @@ describe("briefOutputSchema: steps (Q64)", () => {
   });
 
   it("does not require steps, so a single call stays valid", () => {
-    expect(briefOutputSchema.required).not.toContain("steps");
+    expect(agentOutputSchema.required).not.toContain("steps");
   });
 });

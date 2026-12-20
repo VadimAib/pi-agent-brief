@@ -4,7 +4,7 @@
  *
  * It plays two roles, because the same extension is loaded in the parent and in the child:
  *
- *   Parent — registers the `brief` tool and the `/agents` command, owns the session budget
+ *   Parent — registers the `agent` tool and the `/agents` command, owns the session budget
  *            and the mention cache, and hands the permission rules to each child.
  *   Child  — when `PI_AGENT_BRIEF_RULES` is set, reads the rules at `session_start` and
  *            enforces them in the `tool_call` hook.
@@ -27,13 +27,12 @@ import {
   MAX_TOKENS_FLAG,
   UNLIMITED,
   ceilingOrNull,
-  emptyBudget,
   formatCost,
   type BudgetScope,
 } from "./budget.ts";
 import { describeDecision, evaluatePermission, type PermissionRule } from "./permissions.ts";
-import { appendBudget, appendChildUsage, appendJob, readJobRecords, restoreBudget, restoreJobs } from "./records.ts";
-import { briefOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
+import { appendBudget, appendChildUsage, appendJob, appendStepEntry, readJobRecords, restoreBudget, restoreJobs } from "./records.ts";
+import { agentOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
 import {
   RULES_ENV,
   createClient,
@@ -65,7 +64,7 @@ const PACKAGE_PROMPTS_DIR = fileURLToPath(new URL("../prompts", import.meta.url)
  */
 type StructuredContent = NonNullable<AgentToolResult<BriefDetails>["structuredContent"]>;
 
-export default function briefExtension(pi: ExtensionAPI): void {
+export default function agentExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
   const conversations = createConversationStore();
   let agents: AgentConfig[] = [];
@@ -74,8 +73,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
   let lastUserPrompt = "";
   let childTemperature: number | undefined;
   let childSeed: number | undefined;
-  const counter = { state: emptyBudget(), reserved: 0 };
-
   /** Background jobs: jobId -> outcome. Kept in memory for the lifetime of the extension. */
   interface BriefJob {
     status: "running" | "completed" | "failed" | "interrupted" | "cancelled";
@@ -87,7 +84,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
     label?: string;
     tokens?: number;
     cost?: number;
-    /** Present while the job runs: `brief-result({ cancel: true })` aborts through it (Q77). */
+    /** Present while the job runs: `agent-result({ cancel: true })` aborts through it (Q77). */
     controller?: AbortController;
     /** The step labels this job owns, so a cancel clears only its widget rows (Q87). */
     labels?: string[];
@@ -108,7 +105,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
   }
 
   function generateJobId(): string {
-    return `brief-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   }
 
   const sessionLimits = (): BudgetScope => {
@@ -120,15 +117,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
   };
 
   pi.registerFlag(MAX_TOKENS_FLAG, {
-    description: "Per-session token ceiling for brief (default unlimited)",
+    description: "Per-session token ceiling for agent (default unlimited)",
     type: "string",
   });
   pi.registerFlag(MAX_COST_FLAG, {
-    description: "Per-session USD ceiling for brief, enforced only when the provider reports cost",
+    description: "Per-session USD ceiling for agent, enforced only when the provider reports cost",
     type: "string",
   });
   pi.registerFlag(MAX_CONCURRENT_FLAG, {
-    description: "Maximum concurrent brief children (default 4, ceiling 8)",
+    description: "Maximum concurrent agent children (default 4, ceiling 8)",
     type: "string",
   });
 
@@ -168,14 +165,9 @@ export default function briefExtension(pi: ExtensionAPI): void {
       }
     }
 
-    // Parent role: recover the session budget from the branch, never from message sums.
-    const restored = restoreBudget(ctx.sessionManager.getBranch() as never);
-    if ("error" in restored) {
-      // A corrupt record means the spend is unknown. Refusing is the only safe answer.
-      rulesError = restored.error;
-    } else {
-      counter.state = restored.state;
-    }
+    // Parent role: session budget is tracked per child now, so there is no shared
+    // counter to restore from the branch. Each step starts from zero.
+    restoreBudget(ctx.sessionManager.getBranch() as never);
 
     // Parent role: recover background jobs from the branch (Q72). A job recorded as
     // `running` was cut off by the restart and is reported as `interrupted`.
@@ -219,10 +211,10 @@ export default function briefExtension(pi: ExtensionAPI): void {
     }
     // Tell the model which subagents it can launch (Q75). Skills are already listed
     // natively by Pi's `<skills>` section; this section adds the agents and the
-    // connection to `brief({skills: [...]})`. Pi diffs sections, so an unchanged
+    // connection to `agent({skills: [...]})`. Pi diffs sections, so an unchanged
     // catalog costs nothing after the first turn.
     const catalog = buildCatalog(agents);
-    if (catalog !== "") event.systemPromptOptions.sections["brief_catalog"] = catalog;
+    if (catalog !== "") event.systemPromptOptions.sections["agent_catalog"] = catalog;
   });
 
   // Child role: the fine level of enforcement (Q17).
@@ -255,7 +247,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("agents", {
-    description: "List the agents available to brief",
+    description: "List the agents available to the agent tool",
     handler: async (_args, ctx) => {
       ctx.ui.notify(agentsListing(agents), "info");
     },
@@ -264,7 +256,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
   // One display block per child (Q80). A custom entry renders in the transcript but never
   // enters the LLM context, so the four children of a `tasks[]` call stop looking like one
   // message without paying for the digest twice.
-  pi.registerEntryRenderer<StepEntry>("brief-step", renderStepEntry);
+  pi.registerEntryRenderer<StepEntry>("agent-step", renderStepEntry);
 
   /** Turn a finished step into the display block's data. */
   function stepEntry(outcome: BriefOutcome): StepEntry {
@@ -285,7 +277,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
   }
 
   /**
-   * Active steps and jobs: a live view of what `brief` is doing right now.
+   * Active steps and jobs: a live view of what `agent` is doing right now.
    * Populated by `onStepStart`/`onStepEnd` and by the background job lifecycle.
    */
   interface ActiveStep {
@@ -302,7 +294,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
   const activeJobs = new Map<string, { label?: string; startedAt: number; status: "running" }>();
 
   /** The widget key: one row per running or finished child (Q87). */
-  const STEP_WIDGET_KEY = "brief-steps";
+  const STEP_WIDGET_KEY = "agent-steps";
   /** The context the widget is drawn into; refreshed on `session_start` and `execute`. */
   let uiContext: ExtensionContext | undefined;
   let stepTicker: ReturnType<typeof setInterval> | undefined;
@@ -334,6 +326,16 @@ export default function briefExtension(pi: ExtensionAPI): void {
     }
   }
 
+  /** Sum of tokens from finished steps in the current call, for the live widget and progress text.
+   *  Each child tracks its own counter; this is only the display aggregate. */
+  function sessionSpent(): number {
+    let total = 0;
+    for (const step of activeSteps.values()) {
+      if (step.status === "done" && typeof step.tokens === "number") total += step.tokens;
+    }
+    return total;
+  }
+
   /**
    * Draw the live step list: one row per child, running first, so four children are four
    * rows from the moment they start (Q87). The transcript blocks (Q80) are the result view;
@@ -352,11 +354,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
       return;
     }
     const limits = sessionLimits();
+    const spent = sessionSpent();
     const session =
       limits.maxTokens === UNLIMITED
-        ? `session ${counter.state.tokens} tokens`
-        : `session ${counter.state.tokens}/${limits.maxTokens} tokens`;
-    const rows = [`brief · ${session}`];
+        ? `session ${spent} tokens`
+        : `session ${spent}/${limits.maxTokens} tokens`;
+    const rows = [`agent · ${session}`];
     for (const step of steps.filter((entry) => entry.status === "running")) {
       const seconds = Math.max(0, Math.floor((Date.now() - step.startedAt) / 1000));
       rows.push(`▸ ${step.label} (${step.agent}) · ${seconds}s`);
@@ -402,7 +405,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
     const left =
       limits.maxTokens === UNLIMITED
         ? "no ceiling"
-        : `${Math.max(0, limits.maxTokens - counter.state.tokens)} left`;
+        : `${Math.max(0, limits.maxTokens - sessionSpent())} left`;
     const running = [...activeSteps.values()].filter((s) => s.status === "running");
     const parts: string[] = [];
     if (running.length > 0) {
@@ -415,24 +418,24 @@ export default function briefExtension(pi: ExtensionAPI): void {
       parts.push("no agents running");
     }
     parts.push(
-      `session ${counter.state.tokens}${limits.maxTokens === UNLIMITED ? "" : `/${limits.maxTokens}`} tokens (${left})`,
+      `session ${sessionSpent()}${limits.maxTokens === UNLIMITED ? "" : `/${limits.maxTokens}`} tokens (${left})`,
     );
     if (activeJobs.size > 0) parts.push(`${activeJobs.size} background job(s)`);
-    return `brief progress — ${parts.join("; ")}`;
+    return `agent progress — ${parts.join("; ")}`;
   }
 
   // The human's stop for a background job (Q85). A foreground run is stopped with Esc; a
   // background job outlives that signal, so it needs its own command.
-  pi.registerCommand("brief-cancel", {
-    description: "Cancel a running background brief job",
+  pi.registerCommand("agent-cancel", {
+    description: "Cancel a running background agent job",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) {
-        ctx.ui.notify("brief: /brief-cancel needs an interactive UI", "warning");
+        ctx.ui.notify("agent: /agent-cancel needs an interactive UI", "warning");
         return;
       }
       const running = [...jobs.entries()].filter(([, job]) => job.status === "running");
       if (running.length === 0) {
-        ctx.ui.notify("brief: no background jobs are running", "info");
+        ctx.ui.notify("agent: no background jobs are running", "info");
         return;
       }
 
@@ -453,15 +456,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
         clearStepWidget(job.labels);
         appendJob(pi, { jobId, status: "cancelled", at: Date.now() });
       }
-      ctx.ui.notify(`brief: cancelled ${targets.length} job(s)`, "info");
+      ctx.ui.notify(`agent: cancelled ${targets.length} job(s)`, "info");
     },
   });
 
   pi.registerTool({
-    name: "brief",
-    label: "Brief",
+    name: "agent",
+    label: "Agent",
     description:
-      "Delegate a task to an isolated Pi session and get a bounded digest back. Every run reports exact token and cost figures; a ceiling is opt-in. " +
+      "Delegate a task to an isolated subagent session and get a bounded digest back. Every run reports exact token and cost figures; a ceiling is opt-in. " +
       "Available agents: scout (read-only codebase exploration), worker (general-purpose default, no domain), reviewer (read-only code review). " +
       "Use /agents to list all available agents.",
     parameters: Type.Object({
@@ -482,6 +485,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
               skills: Type.Optional(
                 Type.Array(Type.String(), {
                   description: "Skills for this step only; unioned with agent and call-level skills.",
+                }),
+              ),
+              model: Type.Optional(
+                Type.String({
+                  description:
+                    "Model for this step only, as provider/model-id. Overrides the call, the agent and the parent session.",
                 }),
               ),
               maxTokens: Type.Optional(
@@ -511,6 +520,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
                   description: "Skills for this step only; unioned with agent and call-level skills.",
                 }),
               ),
+              model: Type.Optional(
+                Type.String({
+                  description:
+                    "Model for this step only, as provider/model-id. Overrides the call, the agent and the parent session.",
+                }),
+              ),
               maxTokens: Type.Optional(
                 Type.Number({
                   description:
@@ -527,13 +542,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
         ),
       ),
       skills: Type.Optional(Type.Array(Type.String(), { description: "Skills to arm." })),
-      maxTokens: Type.Optional(
-        Type.Number({
+      model: Type.Optional(
+        Type.String({
           description:
-            "Per-child token ceiling: every step gets this much, it is not a total for the call. Omit for unlimited; the session ceiling is the total.",
+            "Model for every step in this call, as provider/model-id. A step's own `model` wins; absent inherits the agent's model or the parent session's.",
         }),
       ),
-      maxCostUsd: Type.Optional(Type.Number({ description: "Per-call USD ceiling; omit for unlimited." })),
+      // maxTokens / maxCostUsd are deliberately NOT accepted on the agent call itself.
+      // They can only be set via the host CLI flags (agent-max-tokens, agent-max-cost-usd)
+      // so that agents — even careless ones — cannot impose an unauthorized ceiling.
       timeoutMs: Type.Optional(
         Type.Number({ description: "Wall-clock checkpoint; the session survives for resume." }),
       ),
@@ -556,15 +573,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
       ),
       background: Type.Optional(
         Type.Boolean({
-          description: "Run in the background: returns a jobId immediately; use brief-result to collect the digest.",
+          description: "Run in the background: returns a jobId immediately; use agent-result to collect the digest.",
         }),
       ),
     }),
-    outputSchema: briefOutputSchema,
-    promptSnippet: "brief: delegate to an isolated agent with a hard cost ceiling",
+    outputSchema: agentOutputSchema,
+    promptSnippet: "agent: delegate to an isolated subagent with a hard cost ceiling",
     promptGuidelines: [
-      "Use brief when a task would flood the context with exploration or produce a large diff.",
-      "Every brief call reports tokens and cost; check them before starting more work.",
+      "Use agent when a task would flood the context with exploration or produce a large diff.",
+      "Every agent call reports tokens and cost; check them before starting more work.",
       "Call /agents to see the full list of available agents before choosing one.",
     ],
 
@@ -572,7 +589,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
       const planned = planBrief(params);
       if ("error" in planned) {
         return {
-          content: [{ type: "text", text: `brief: ${planned.error}` }],
+          content: [{ type: "text", text: `agent: ${planned.error}` }],
           details: {},
           isError: true,
         };
@@ -592,7 +609,11 @@ export default function briefExtension(pi: ExtensionAPI): void {
         if (outcome.usage === undefined) return;
         const step = plan.steps.find((entry) => entry.label === outcome.label);
         const agent = step === undefined ? undefined : agents.find((entry) => entry.name === step.agent);
+        // The model that actually ran: step > call > agent > parent (Q95). Recording the
+        // agent's model here would mislabel a step that overrode it.
         const model =
+          step?.model ??
+          plan.model ??
           agent?.model ??
           (ctx.model === undefined ? undefined : `${ctx.model.provider}/${ctx.model.id}`);
         const { provider, model: modelId } = splitModel(model ?? "");
@@ -604,7 +625,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
         return {
           cwd: ctx.cwd,
           sessionLimits: sessionLimits(),
-          counter,
           maxConcurrent: concurrency(),
           // A background job outlives the tool call that started it, so it is deliberately
           // not tied to that call's signal (Q76).
@@ -612,7 +632,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
           resolveAgent: (name) => agents.find((agent) => agent.name === name),
           skillPointers: (agent, callSkills) =>
             planSkills(skills.skills, agent.skills, callSkills, lastUserPrompt).pointers,
-          createClient: (agent) =>
+          createClient: (agent, model) =>
             createClient(
               agent,
               ctx.cwd,
@@ -623,6 +643,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
                 ...(ctx.thinkingLevel === undefined ? {} : { thinking: ctx.thinkingLevel }),
               },
               EXTENSION_ENTRY,
+              model,
             ),
           runChild,
           onStep,
@@ -631,7 +652,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
       }
 
       // Background mode: start the execution as an unawaited promise and return a jobId
-      // immediately. The caller collects the digest later with brief-result (Q69).
+      // immediately. The caller collects the digest later with agent-result (Q69).
       if (params.background === true) {
         const jobId = generateJobId();
         const jobSteps: BriefOutcome[] = [];
@@ -664,7 +685,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
           onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
           renderStepWidget();
           recordChildUsage(outcome);
-          pi.appendEntry("brief-step", stepEntry(outcome));
+          appendStepEntry(pi, stepEntry(outcome));
         }, controller.signal);
 
         void (async () => {
@@ -686,7 +707,13 @@ export default function briefExtension(pi: ExtensionAPI): void {
               structured.push(formatted.structuredContent);
               conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
             }
-            appendBudget(pi, counter.state);
+            appendBudget(pi, {
+              tokens: result.outcomes.reduce((sum, o) => sum + o.tokens, 0),
+              turns: result.outcomes.length,
+              costBasis: "billed",
+              cost: result.outcomes.reduce((sum, o) => sum + (o.cost ?? 0), 0) || undefined,
+              overSinceTurn: undefined,
+            });
             const lastStructured = structured[structured.length - 1]!;
             const lastOutcome = result.outcomes[result.outcomes.length - 1]!;
             const finalStructured: BriefStructured =
@@ -712,7 +739,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
         })();
 
         return {
-          content: [{ type: "text", text: `brief: job ${jobId} started (background)` }],
+          content: [{ type: "text", text: `agent: job ${jobId} started (background)` }],
           details: {},
           structuredContent: { jobId, status: "accepted" },
         };
@@ -733,7 +760,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
         recordChildUsage(outcome);
         // The display block is appended for every finished step, whether or not the host
         // gave us `onUpdate`: it is the only per-child view of a `tasks[]` call (Q80).
-        pi.appendEntry("brief-step", stepEntry(outcome));
+        appendStepEntry(pi, stepEntry(outcome));
         if (onUpdate === undefined) return;
         const blocks = completed.map((entry) => formatResult(entry).content);
         const latest = completed[completed.length - 1]!;
@@ -764,17 +791,18 @@ export default function briefExtension(pi: ExtensionAPI): void {
         }, PROGRESS_TICK_MS);
       }
 
+      const stepLabels = pendingSteps.map((step) => step.label);
       let result: ExecutionResult;
       try {
         result = await executePlan(plan, deps);
       } finally {
         if (progressTicker !== undefined) clearInterval(progressTicker);
-        clearStepWidget();
+        clearStepWidget(stepLabels);
       }
 
       if (result.refused !== undefined) {
         return {
-          content: [{ type: "text", text: `brief: ${result.refused}` }],
+          content: [{ type: "text", text: `agent: ${result.refused}` }],
           details: {},
           isError: true,
         };
@@ -788,7 +816,13 @@ export default function briefExtension(pi: ExtensionAPI): void {
         structured.push(formatted.structuredContent);
         conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
       }
-      appendBudget(pi, counter.state);
+      appendBudget(pi, {
+        tokens: result.outcomes.reduce((sum, o) => sum + o.tokens, 0),
+        turns: result.outcomes.length,
+        costBasis: "billed",
+        cost: result.outcomes.reduce((sum, o) => sum + (o.cost ?? 0), 0) || undefined,
+        overSinceTurn: undefined,
+      });
 
       // Mark any steps still running as done (refusal or early return).
       for (const step of plan.steps) {
@@ -820,27 +854,27 @@ export default function briefExtension(pi: ExtensionAPI): void {
     renderResult: (result, options, theme) => renderResult(result.details as BriefDetails, options.expanded, theme),
   });
 
-  /** Collect the result of a background brief job (Q69). */
+  /** Collect the result of a background agent job (Q69). */
   pi.registerTool({
-    name: "brief-result",
-    label: "Brief Result",
+    name: "agent-result",
+    label: "Agent Result",
     description:
-      "Return the result of a background brief job started with `brief(background: true)`. " +
+      "Return the result of a background agent job started with `agent(background: true)`. " +
       "While the job runs, returns status \"running\"; when finished, returns the full digest. " +
       "Pass `cancel: true` to stop a running job.",
     parameters: Type.Object({
-      jobId: Type.Optional(Type.String({ description: "Job id returned by a background brief call." })),
+      jobId: Type.Optional(Type.String({ description: "Job id returned by a background agent call." })),
       cancel: Type.Optional(
         Type.Boolean({ description: "Stop a running job instead of collecting it." }),
       ),
     }),
-    outputSchema: briefOutputSchema,
+    outputSchema: agentOutputSchema,
 
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
       const jobId = typeof params?.jobId === "string" ? params.jobId : undefined;
       if (jobId === undefined) {
         return {
-          content: [{ type: "text", text: "brief-result: a jobId is required" }],
+          content: [{ type: "text", text: "agent-result: a jobId is required" }],
           details: {},
           isError: true,
         };
@@ -849,7 +883,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
       const job = jobs.get(jobId);
       if (job === undefined) {
         return {
-          content: [{ type: "text", text: `brief-result: unknown job "${jobId}"` }],
+          content: [{ type: "text", text: `agent-result: unknown job "${jobId}"` }],
           details: {},
           isError: true,
         };
@@ -860,7 +894,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
       if (params?.cancel === true) {
         if (job.status !== "running") {
           return {
-            content: [{ type: "text", text: `brief: job ${jobId} is not running (${job.status})` }],
+            content: [{ type: "text", text: `agent: job ${jobId} is not running (${job.status})` }],
             details: {},
             isError: true,
             structuredContent: { jobId, status: job.status } as unknown as StructuredContent,
@@ -876,7 +910,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `brief: job ${jobId} cancelled; ${job.steps.length} step(s) had finished`,
+              text: `agent: job ${jobId} cancelled; ${job.steps.length} step(s) had finished`,
             },
           ],
           details: {},
@@ -886,7 +920,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
 
       if (job.status === "running") {
         return {
-          content: [{ type: "text", text: `brief: job ${jobId} is still running` }],
+          content: [{ type: "text", text: `agent: job ${jobId} is still running` }],
           details: {},
           structuredContent: { jobId, status: "running" } as unknown as StructuredContent,
         };
@@ -900,7 +934,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `brief: job ${jobId} was interrupted by a restart${where}`,
+              text: `agent: job ${jobId} was interrupted by a restart${where}`,
             },
           ],
           details: {},
@@ -920,7 +954,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `brief: job ${jobId} was cancelled; ${job.steps.length} step(s) had finished`,
+              text: `agent: job ${jobId} was cancelled; ${job.steps.length} step(s) had finished`,
             },
           ],
           details: {},
@@ -934,7 +968,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
 
       if (job.status === "failed") {
         return {
-          content: [{ type: "text", text: `brief: job ${jobId} failed: ${job.error ?? "unknown error"}` }],
+          content: [{ type: "text", text: `agent: job ${jobId} failed: ${job.error ?? "unknown error"}` }],
           details: {},
           isError: true,
           structuredContent: { jobId, status: "failed", error: job.error ?? "unknown error" } as unknown as StructuredContent,
@@ -949,7 +983,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `brief: job ${jobId} completed before the restart; digest not retained${where}`,
+              text: `agent: job ${jobId} completed before the restart; digest not retained${where}`,
             },
           ],
           details: {},

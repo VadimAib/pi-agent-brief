@@ -19,7 +19,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   };
 });
 
-import briefExtension from "../src/index.ts";
+import agentExtension from "../src/index.ts";
 import { RULES_ENV, writeRulesFile } from "../src/runner.ts";
 
 type Handler = (...args: any[]) => any;
@@ -62,20 +62,20 @@ function childContext() {
 }
 
 describe("per-child display block (Q80)", () => {
-  it("registers the brief-step entry renderer", () => {
+  it("registers the agent-step entry renderer", () => {
     const { api } = makeApi();
-    briefExtension(api);
-    expect(api.registerEntryRenderer).toHaveBeenCalledWith("brief-step", expect.any(Function));
+    agentExtension(api);
+    expect(api.registerEntryRenderer).toHaveBeenCalledWith("agent-step", expect.any(Function));
   });
 });
 
-describe("/brief-cancel (Q85)", () => {
+describe("/agent-cancel (Q85)", () => {
   it("says so when no background job is running", async () => {
     const { api, commands } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     const notify = vi.fn();
 
-    await commands["brief-cancel"]!("", { ui: { notify }, mode: "tui", hasUI: true });
+    await commands["agent-cancel"]!("", { ui: { notify }, mode: "tui", hasUI: true });
 
     expect(notify).toHaveBeenCalledWith(
       expect.stringContaining("no background jobs are running"),
@@ -87,7 +87,7 @@ describe("/brief-cancel (Q85)", () => {
 describe("resources_discover (Q51)", () => {
   it("hands the package's prompt and skill directories to the host", async () => {
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
 
     const result = await handlers.resources_discover![0]!();
     expect(result.promptPaths).toHaveLength(1);
@@ -102,7 +102,7 @@ describe("resources_discover (Q51)", () => {
 describe("before_agent_start catalog (Q75)", () => {
   it("injects the agent catalog as a system-prompt section", async () => {
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     await handlers.session_start![0]!({}, childContext());
 
     const systemPromptOptions: { sections: Record<string, string> } = { sections: {} };
@@ -112,12 +112,12 @@ describe("before_agent_start catalog (Q75)", () => {
       systemPromptOptions,
     });
 
-    const catalog = systemPromptOptions.sections.brief_catalog;
-    expect(catalog).toContain("Agents (pass to brief({agent: ...})):");
+    const catalog = systemPromptOptions.sections.agent_catalog;
+    expect(catalog).toContain("Agents (pass to agent({agent: ...})):");
     expect(catalog).toContain("reviewer");
     expect(catalog).toContain("scout");
     expect(catalog).toContain("worker");
-    expect(catalog).toContain("brief({skills: [...]})");
+    expect(catalog).toContain("agent({skills: [...]})");
   });
 });
 
@@ -130,7 +130,7 @@ describe("before_provider_request (Q49)", () => {
     process.env.PI_AGENT_BRIEF_SEED = "42";
 
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     await handlers.session_start![0]!({}, childContext());
 
     const payload: Record<string, unknown> = { model: "x" };
@@ -141,7 +141,7 @@ describe("before_provider_request (Q49)", () => {
 
   it("leaves the payload untouched in the parent role", async () => {
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
 
     const payload: Record<string, unknown> = { model: "x" };
     const result = await handlers.before_provider_request![0]!({ payload });
@@ -157,7 +157,7 @@ describe("before_provider_request (Q49)", () => {
     process.env.PI_AGENT_BRIEF_SEED = "1.5";
 
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     await handlers.session_start![0]!({}, childContext());
 
     const payload: Record<string, unknown> = { model: "x" };
@@ -173,7 +173,7 @@ describe("tool_call enforcement (Q17)", () => {
     process.env[RULES_ENV] = handoff.path;
 
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     await handlers.session_start![0]!({}, childContext());
 
     const block = await handlers.tool_call![0]!({
@@ -190,7 +190,7 @@ describe("tool_call enforcement (Q17)", () => {
     process.env[RULES_ENV] = handoff.path;
 
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     await handlers.session_start![0]!({}, childContext());
 
     const result = await handlers.tool_call![0]!({
@@ -204,7 +204,7 @@ describe("tool_call enforcement (Q17)", () => {
     process.env[RULES_ENV] = "/definitely/not/a/rules/file.json";
 
     const { api, handlers } = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     await handlers.session_start![0]!({}, childContext());
 
     const block = await handlers.tool_call![0]!({

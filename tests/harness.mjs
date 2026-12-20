@@ -8,7 +8,6 @@
  * Run with `npm run test:harness`.
  */
 
-import { emptyBudget } from "../src/budget.ts";
 import { evaluatePermission } from "../src/permissions.ts";
 import { appendBudget, restoreBudget } from "../src/records.ts";
 import { runChild } from "../src/runner.ts";
@@ -141,17 +140,17 @@ function skill(name, manual = false) {
 }
 
 /** Build dispatch deps. `clients` is a queue of fakes, one per step. */
-function deps({ agents = [agent("worker")], clients = [], counter = { state: emptyBudget() }, sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent, signal, runChildOverride } = {}) {
+function deps({ agents = [agent("worker")], clients = [], sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent, signal, runChildOverride, clientModels } = {}) {
   let index = 0;
   return {
     cwd: "/project",
     sessionLimits,
-    counter,
     ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
     ...(signal === undefined ? {} : { signal }),
     resolveAgent: (name) => agents.find((entry) => entry.name === name),
     skillPointers,
-    createClient: () => {
+    createClient: (_agent, model) => {
+      if (clientModels) clientModels.push(model);
       const next = clients[index] ?? fakeClient();
       index += 1;
       return next.client;
@@ -363,15 +362,14 @@ scenario("budget exhaustion", async () => {
   const planned = planBrief({ task: "spend it all" });
   assert("plan" in planned, "planBrief rejected a valid call");
 
-  const counter = { state: emptyBudget(), reserved: 0 };
   const result = await executePlan(
     planned.plan,
-    deps({ clients: [{ client, state }], counter, sessionLimits: { maxTokens: 3000 } }),
+    deps({ clients: [{ client, state }], sessionLimits: { maxTokens: 3000 } }),
   );
   equal(result.outcomes[0].status, "aborted", "status");
   equal(state.followUps.length, 1, "one wrap-up");
   equal(state.aborts, 1, "aborted once");
-  assert(counter.state.tokens > 3000, "the session counter recorded the overshoot");
+  assert(result.outcomes[0].tokens > 3000, "the child recorded the overshoot");
 });
 
 scenario("unlimited by default (Q84)", async () => {
@@ -384,12 +382,10 @@ scenario("unlimited by default (Q84)", async () => {
   const planned = planBrief({ task: "review the whole project" });
   assert("plan" in planned, "planBrief rejected a valid call");
 
-  const counter = { state: emptyBudget(), reserved: 0 };
   const result = await executePlan(
     planned.plan,
     deps({
       clients: [{ client, state }],
-      counter,
       sessionLimits: { maxTokens: Number.POSITIVE_INFINITY },
     }),
   );
@@ -415,9 +411,11 @@ scenario("session restore", async () => {
   const planned = planBrief({ task: "should not run" });
   assert("plan" in planned, "planBrief rejected a valid call");
 
+  // The restored budget is 2M tokens, far above any per-child ceiling; use a tiny
+  // session ceiling so the step is refused before it starts (individual counters start at 0).
   const result = await executePlan(
     planned.plan,
-    deps({ clients: [{ client, state }], counter: { state: restored.state } }),
+    deps({ clients: [{ client, state }], sessionLimits: { maxTokens: 1000 } }),
   );
   assert(result.refused !== undefined, "an exhausted session was allowed to start");
   includes(result.refused, "session budget exhausted", "refusal message");
@@ -475,6 +473,25 @@ scenario("writes: false restores concurrency (Q62)", async () => {
   const result = await executePlan(planned.plan, deps({ clients }));
   equal(result.outcomes.length, 2, "both steps ran");
   assert(tracker.peak > 1, `writes: false did not restore concurrency: peak ${tracker.peak}`);
+});
+
+scenario("per-step model (Q95)", async () => {
+  // A step's `model` wins over the call-level `model`; a step without one inherits the
+  // call-level value. Steps run concurrently, so compare the recorded set.
+  const models = [];
+  const clients = [fakeClient({ text: "a" }), fakeClient({ text: "b" })];
+  const h = deps({ clients, clientModels: models });
+  const planned = planBrief({
+    model: "call/model",
+    tasks: [
+      { agent: "worker", task: "a", label: "a", model: "step/model" },
+      { agent: "worker", task: "b", label: "b" },
+    ],
+  });
+  assert("plan" in planned, "planBrief rejected a valid tasks call with per-step model");
+
+  await executePlan(planned.plan, h);
+  equal(models.slice().sort().join(","), "call/model,step/model", "step model wins, call model fills the rest");
 });
 
 scenario("per-step skills (Q67)", async () => {
@@ -588,23 +605,19 @@ scenario("per-child budget isolation (Q78)", async () => {
   // Each step reserves only CHILD_FIXED_COST_TOKENS (2 500) from the session budget,
   // so 4 concurrent steps can all start with only 10 000 reserved. Each child is
   // independently capped at its own callLimits.maxTokens by runChild.
-  const counter = { state: emptyBudget(), reserved: 0 };
   const starts = [];
   const h = deps({
     agents: [agent("worker")],
     sessionLimits: { maxTokens: 200_000 },
-    counter,
     runChildOverride: async (request) => {
       starts.push(request.callLimits.maxTokens);
-      counter.state.tokens += 150_000;
       return { status: "ok", text: "done", tokens: 150_000, cost: 0, contextPercent: 5, sessionFile: "/s.jsonl", stderr: "" };
     },
   });
   const planned = planBrief({
-    // An explicit ceiling, so the scenario tests the isolation mechanism rather than the
-    // default (which is now unlimited, Q84).
-    maxTokens: 150_000,
-    tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "worker", task: `t${i}`, label: `t${i}` })),
+    // Per-step ceilings (set on each task, not on the call — call-level ceilings are
+    // flag-only, Q84). Each child gets its own 150k ceiling.
+    tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "worker", task: `t${i}`, label: `t${i}`, maxTokens: 150_000 })),
   });
   assert("plan" in planned, "planBrief rejected a valid tasks call");
 
@@ -614,7 +627,10 @@ scenario("per-child budget isolation (Q78)", async () => {
   for (const maxTokens of starts) {
     equal(maxTokens, 150_000, "each child gets its own 150k ceiling");
   }
-  assert(counter.state.tokens > 0, "session counter recorded spend from children");
+  assert(result.outcomes.length === 4, "all 4 children reported outcomes");
+  for (const outcome of result.outcomes) {
+    assert(outcome.tokens > 0, "each child spent tokens on its own counter");
+  }
 });
 
 // ---------------------------------------------------------------- runner

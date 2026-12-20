@@ -31,7 +31,7 @@ vi.mock("../src/runner.ts", async (importOriginal) => {
   return { ...actual, runChild: mocks.runChild, createClient: mocks.createClient };
 });
 
-import briefExtension from "../src/index.ts";
+import agentExtension from "../src/index.ts";
 import type { RunOutcome, RunRequest } from "../src/runner.ts";
 
 type Handler = (...args: any[]) => any;
@@ -66,7 +66,7 @@ function makeApi(): Api {
     events: { on: vi.fn(), emit: vi.fn() },
     ui: { notify: vi.fn(), setWidget: vi.fn() },
   };
-  return { api, handlers, commands, tool: (name = "brief") => definitions[name] };
+  return { api, handlers, commands, tool: (name = "agent") => definitions[name] };
 }
 
 function outcome(text: string): RunOutcome {
@@ -91,7 +91,7 @@ const ctx = {
 /** Load the extension, run `session_start`, and hand back the registered tool. */
 async function setup(): Promise<Api> {
   const made = makeApi();
-  briefExtension(made.api);
+  agentExtension(made.api);
   await made.handlers.session_start![0]!({}, ctx);
   return made;
 }
@@ -137,7 +137,7 @@ describe("F25 — is there a progress channel? (implemented, Q63)", () => {
 });
 
 describe("Q80 — one display block per child", () => {
-  it("appends a brief-step entry per finished step", async () => {
+  it("appends a agent-step entry per finished step", async () => {
     const made = await setup();
     mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
 
@@ -150,7 +150,7 @@ describe("Q80 — one display block per child", () => {
     );
 
     const appended = made.api.appendEntry.mock.calls.filter(
-      ([type]: [string]) => type === "brief-step",
+      ([type]: [string]) => type === "agent-step",
     );
     expect(appended).toHaveLength(2);
     expect(appended.map(([, data]: [string, { label: string }]) => data.label)).toEqual([
@@ -166,7 +166,7 @@ describe("Q80 — one display block per child", () => {
     await made.tool().execute("call-1", { task: "one" }, undefined, undefined, ctx);
 
     const [, data] = made.api.appendEntry.mock.calls.find(
-      ([type]: [string]) => type === "brief-step",
+      ([type]: [string]) => type === "agent-step",
     )!;
     expect(data.preview).toHaveLength(1_000);
     expect(data.previewTruncated).toBe(true);
@@ -243,7 +243,7 @@ describe("F27 / F30 — parameters the tool does and does not have", () => {
 describe("Q87 — the live step widget", () => {
   it("shows one row per child from the start, then clears when the call is over", async () => {
     const made = makeApi();
-    briefExtension(made.api);
+    agentExtension(made.api);
     const uiCtx = {
       ...ctx,
       hasUI: true,
@@ -266,7 +266,7 @@ describe("Q87 — the live step widget", () => {
     expect(rows.some((value) => value.some((row) => row.includes("first")))).toBe(true);
     expect(rows.some((value) => value.some((row) => row.includes("second")))).toBe(true);
     // The widget is cleared when the call is over.
-    expect(uiCtx.ui.setWidget).toHaveBeenLastCalledWith("brief-steps", undefined);
+    expect(uiCtx.ui.setWidget).toHaveBeenLastCalledWith("agent-steps", undefined);
   });
 });
 
@@ -299,7 +299,36 @@ describe("Q85 — the parent counts the child's spend and can cancel a job", () 
     expect(calls[1]![0]).toMatchObject({ kind: "subagent", note: "second" });
   });
 
-  it("/brief-cancel aborts a running job and records it as cancelled", async () => {
+  it("records the model that actually ran, including a step override (Q95)", async () => {
+    const made = await setup();
+    mocks.runChild.mockImplementation(async () => ({
+      ...outcome("done"),
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, totalFromProvider: true },
+      },
+    }));
+
+    await made.tool().execute(
+      "call-1",
+      { model: "call/model", tasks: [{ task: "a", label: "first", model: "step/model" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(made.api.appendUsage.mock.calls[0]![0]).toMatchObject({
+      provider: "step",
+      model: "model",
+      note: "first",
+    });
+  });
+
+  it("/agent-cancel aborts a running job and records it as cancelled", async () => {
     const made = await setup();
     let seen: AbortSignal | undefined;
     mocks.runChild.mockImplementation(async (request: RunRequest) => {
@@ -320,7 +349,7 @@ describe("Q85 — the parent counts the child's spend and can cancel a job", () 
     const jobId = start.structuredContent!.jobId;
 
     const select = vi.fn(async () => "cancel all");
-    await made.commands["brief-cancel"]!("", {
+    await made.commands["agent-cancel"]!("", {
       ui: { select, notify: vi.fn() },
       hasUI: true,
       mode: "tui",
@@ -329,7 +358,7 @@ describe("Q85 — the parent counts the child's spend and can cancel a job", () 
     expect(seen?.aborted).toBe(true);
     const cancelled = made.api.appendEntry.mock.calls.find(
       ([type, data]: [string, { jobId?: string; status?: string }]) =>
-        type === "agent-brief:job" && data.jobId === jobId && data.status === "cancelled",
+        type === "agent:job" && data.jobId === jobId && data.status === "cancelled",
     );
     expect(cancelled).toBeDefined();
     // Let the aborted run settle so the test does not leave a pending promise.
@@ -351,7 +380,7 @@ describe("F30 — background mode", () => {
     });
   });
 
-  it("brief-result returns running while the job is in flight", async () => {
+  it("agent-result returns running while the job is in flight", async () => {
     const { tool } = await setup();
     let resolveStart: ((value?: unknown) => void) | undefined;
     mocks.runChild.mockImplementation(async () => {
@@ -364,7 +393,7 @@ describe("F30 — background mode", () => {
     const start = await tool().execute("call-1", { task: "x", background: true }, undefined, undefined, ctx);
     const jobId = start.structuredContent!.jobId;
 
-    const resultTool = tool("brief-result");
+    const resultTool = tool("agent-result");
     const running = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
     expect(running.structuredContent).toMatchObject({ jobId, status: "running" });
 
@@ -373,7 +402,7 @@ describe("F30 — background mode", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
-  it("brief-result collects the completed job and drops it from memory", async () => {
+  it("agent-result collects the completed job and drops it from memory", async () => {
     const { tool } = await setup();
     mocks.runChild.mockImplementation(async () => outcome("done"));
 
@@ -383,7 +412,7 @@ describe("F30 — background mode", () => {
     // Даём background-промису время на выполнение.
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const resultTool = tool("brief-result");
+    const resultTool = tool("agent-result");
     const collected = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
     expect(collected.isError).toBeUndefined();
     expect(collected.content[0].text).toContain("done");
@@ -394,7 +423,7 @@ describe("F30 — background mode", () => {
     expect(again.content[0].text).toContain(`unknown job "${jobId}"`);
   });
 
-  it("brief-result reports a failed job", async () => {
+  it("agent-result reports a failed job", async () => {
     const { tool } = await setup();
     mocks.runChild.mockImplementation(async () => {
       throw new Error("boom");
@@ -405,7 +434,7 @@ describe("F30 — background mode", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const resultTool = tool("brief-result");
+    const resultTool = tool("agent-result");
     const failed = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
     expect(failed.isError).toBe(true);
     expect(failed.content[0].text).toContain("boom");
@@ -428,7 +457,7 @@ describe("F30 — background mode", () => {
     const jobId = start.structuredContent!.jobId;
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const resultTool = tool("brief-result");
+    const resultTool = tool("agent-result");
     const cancelled = await resultTool.execute("call-2", { jobId, cancel: true }, undefined, undefined, ctx);
     expect(cancelled.structuredContent).toMatchObject({ jobId, status: "cancelled" });
     expect(seen?.aborted).toBe(true);
@@ -449,7 +478,7 @@ describe("F30 — background mode", () => {
     const jobId = start.structuredContent!.jobId;
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const resultTool = tool("brief-result");
+    const resultTool = tool("agent-result");
     const refused = await resultTool.execute("call-2", { jobId, cancel: true }, undefined, undefined, ctx);
     expect(refused.isError).toBe(true);
     expect(refused.content[0].text).toContain("is not running (completed)");
@@ -516,6 +545,64 @@ describe("F31 — chain[] carries steps too", () => {
       "first",
       "second",
     ]);
+  });
+});
+
+describe("F8 — output file streaming is absent", () => {
+  it("no source writes per-child JSONL transcripts to disk for output streaming", () => {
+    // F8: Option A (in-memory, truncate) is current. Option B (JSONL per child on disk)
+    // is a new disk failure mode and is not implemented.
+    // Exclude comments: a doc example in result.ts mentions .jsonl but does not stream.
+    const nonCommentLines = srcFiles().flatMap((text) =>
+      text.split("\n").filter((line) => !line.trimStart().startsWith("*") && !line.trimStart().startsWith("//")),
+    );
+    const streamWrites = nonCommentLines.some(
+      (line) =>
+        line.includes("createWriteStream") || line.includes("WriteStream") || /\.jsonl/i.test(line),
+    );
+    expect(streamWrites).toBe(false);
+  });
+});
+
+describe("F36 — per-step model selection (implemented, Q95)", () => {
+  it("the schema accepts `model` on the call and on each step", async () => {
+    const { tool } = await setup();
+    const params = tool().parameters.properties;
+    expect(Object.keys(params)).toContain("model");
+    expect(Object.keys(params.tasks.items.properties)).toContain("model");
+    expect(Object.keys(params.chain.items.properties)).toContain("model");
+  });
+
+  it("a step's model wins over the call's model", async () => {
+    const made = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+
+    await made.tool().execute(
+      "call-1",
+      {
+        model: "call/model",
+        tasks: [
+          { task: "a", label: "first", model: "step/model" },
+          { task: "b", label: "second" },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const models = mocks.createClient.mock.calls.map((call: unknown[]) => call[4]);
+    expect(models).toContain("step/model");
+    expect(models).toContain("call/model");
+  });
+
+  it("no model anywhere leaves the inheritance chain untouched", async () => {
+    const made = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+
+    await made.tool().execute("call-1", { task: "one" }, undefined, undefined, ctx);
+
+    expect((mocks.createClient.mock.calls[0] as unknown[])[4]).toBeUndefined();
   });
 });
 

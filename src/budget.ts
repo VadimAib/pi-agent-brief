@@ -63,14 +63,14 @@ export const UNLIMITED = Number.POSITIVE_INFINITY;
 
 /**
  * The measured fixed cost of one child: prompt, tool declarations and the first turn
- * (`.dev/ARCHITECTURE.md`, "Token budget": 1 900-2 500). Used as the preflight floor: below
- * it a step cannot produce a coherent result, so it is refused instead of started (Q70).
+ * (measured range 1 900-2 500 tokens). Used as the preflight floor: below it a step cannot
+ * produce a coherent result, so it is refused instead of started (Q70).
  */
 export const CHILD_FIXED_COST_TOKENS = 2_500;
 
 /** Named in the refusal message, so the model can tell the user what to raise. */
-export const MAX_TOKENS_FLAG = "brief-max-tokens";
-export const MAX_COST_FLAG = "brief-max-cost-usd";
+export const MAX_TOKENS_FLAG = "agent-max-tokens";
+export const MAX_COST_FLAG = "agent-max-cost-usd";
 
 export const DEFAULT_CALL_BUDGET: BudgetScope = { maxTokens: DEFAULT_CALL_MAX_TOKENS };
 export const DEFAULT_SESSION_BUDGET: BudgetScope = { maxTokens: DEFAULT_SESSION_MAX_TOKENS };

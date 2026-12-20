@@ -27,6 +27,7 @@ import {
   runChild,
   splitModel,
   writeRulesFile,
+  childEnv,
   type ChildClient,
   type ChildStats,
 } from "../src/runner.ts";
@@ -236,6 +237,25 @@ describe("resolveChildModel / resolveChildThinking", () => {
     expect(resolveChildModel(agent(), {})).toBeUndefined();
   });
 
+  it("prefers an explicit override over the agent and the parent (Q95)", () => {
+    expect(resolveChildModel(agent({ model: "a/b" }), parent, "x/y")).toEqual({
+      provider: "x",
+      model: "y",
+    });
+  });
+
+  it("an override wins even when the agent sets no model", () => {
+    expect(resolveChildModel(agent(), parent, "x/y")).toEqual({ provider: "x", model: "y" });
+  });
+
+  it("an absent override keeps the agent-then-parent chain", () => {
+    expect(resolveChildModel(agent({ model: "a/b" }), parent, undefined)).toEqual({
+      provider: "a",
+      model: "b",
+    });
+    expect(resolveChildModel(agent(), parent, undefined)).toEqual({ provider: "p", model: "m" });
+  });
+
   it("prefers the agent's own thinking level", () => {
     expect(resolveChildThinking(agent({ thinking: "low" }), parent)).toBe("low");
   });
@@ -351,6 +371,30 @@ describe("writeRulesFile / readRulesFile", () => {
       rules: [],
     });
     handoff.cleanup();
+  });
+});
+
+describe("childEnv (TD-privacy-5)", () => {
+  it("passes through only the PI_* namespace", () => {
+    const env = childEnv({
+      PI_API_KEY: "sk-secret",
+      PI_BASE_URL: "https://proxy.example",
+      PI_AGENT_BRIEF_TEMPERATURE: "0.2",
+      GITHUB_TOKEN: "ghp_secret",
+      ANTHROPIC_API_KEY: "sk-ant-secret",
+      PATH: "/usr/bin",
+      "": "empty-key",
+    });
+    expect(env).toEqual({
+      PI_API_KEY: "sk-secret",
+      PI_BASE_URL: "https://proxy.example",
+      PI_AGENT_BRIEF_TEMPERATURE: "0.2",
+    });
+  });
+
+  it("drops every caller-side secret and leaves an empty object when nothing matches", () => {
+    expect(childEnv({ GITHUB_TOKEN: "x", API_KEY: "y", PATH: "/bin" })).toEqual({});
+    expect(childEnv({})).toEqual({});
   });
 });
 

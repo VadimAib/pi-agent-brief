@@ -57,23 +57,23 @@ function willSerialize(entry: unknown, isWriter: ((agent: string) => boolean) | 
 /** The call line: what the model asked for, before anything ran. */
 export function renderCallText(args: CallArgs, isWriter?: (agent: string) => boolean): string {
   if (Array.isArray(args.tasks)) {
-    if (args.tasks.length === 0) return "brief tasks 0";
+    if (args.tasks.length === 0) return "agent tasks 0";
     const labels = args.tasks.map((entry, index) => {
       const label = stepLabel(entry, index);
       return willSerialize(entry, isWriter) ? `${label}*` : label;
     });
     const marked = labels.some((label) => label.endsWith("*"));
-    return `brief tasks ${args.tasks.length}: ${labels.join(", ")}${marked ? " (* = serialized)" : ""}`;
+    return `agent tasks ${args.tasks.length}: ${labels.join(", ")}${marked ? " (* = serialized)" : ""}`;
   }
   if (Array.isArray(args.chain)) {
     const labels = args.chain.map((entry, index) => stepLabel(entry, index));
-    return `brief chain ${args.chain.length}: ${labels.join(", ")}`;
+    return `agent chain ${args.chain.length}: ${labels.join(", ")}`;
   }
-  const agent = typeof args.agent === "string" && args.agent !== "" ? args.agent : "worker";
+  const agentName = typeof args.agent === "string" && args.agent !== "" ? args.agent : "worker";
   const raw = typeof args.task === "string" ? args.task : "";
   const task = raw.replace(/\s+/g, " ").trim();
   const preview = task.length > 80 ? `${task.slice(0, 77)}...` : task;
-  return `brief ${agent} "${preview}"`;
+  return `agent ${agentName} "${preview}"`;
 }
 
 /** The result line: the envelope, plus the body and stderr when expanded. */
@@ -153,7 +153,7 @@ export function renderStepEntryText(entry: StepEntry, expanded: boolean): string
   return parts.join("\n\n");
 }
 
-/** `registerEntryRenderer("brief-step", ...)` for the per-child blocks (Q80). */
+/** `registerEntryRenderer("agent-step", ...)` for the per-child blocks (Q80). */
 export function renderStepEntry(
   entry: CustomEntry<StepEntry>,
   options: EntryRenderOptions,
@@ -182,7 +182,7 @@ export function agentsListing(agents: readonly AgentConfig[]): string {
  * The model-facing catalog of agents (Q75). Injected as a system-prompt section so the
  * main-session model knows which subagents it can launch. Skills are already listed
  * natively by Pi's `<skills>` section, so this only names the agents and connects the
- * skill list to the `brief` tool. Pure: it formats a value it is given.
+ * skill list to the `agent` tool. Pure: it formats a value it is given.
  */
 export function buildCatalog(agents: readonly AgentConfig[]): string {
   if (agents.length === 0) return "";
@@ -198,9 +198,9 @@ export function buildCatalog(agents: readonly AgentConfig[]): string {
     return `  ${name}  ${description}; tools: ${tools}${skills}`;
   });
   return [
-    "Agents (pass to brief({agent: ...})):",
+    "Agents (pass to agent({agent: ...})):",
     ...lines,
-    "Skills listed in <skills> can be armed for a child via brief({skills: [...]}).",
+    "Skills listed in <skills> can be armed for a child via agent({skills: [...]}).",
   ].join("\n");
 }
 

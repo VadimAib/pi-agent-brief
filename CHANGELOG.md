@@ -2,6 +2,20 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.0] — 2026-12-20
+
+### First stable release
+
+The frozen contract Q1-Q72 is complete and pinned by 425 passing tests and 27/27 headless harness scenarios. `npm run typecheck` exits 0. Real-Pi child spawn verified on `kilofree/nvidia/nemotron-3.5-super-vl:free`.
+
+### Added
+- **Per-step model selection (Q95, F36).** `model` is accepted on the `agent()` call and on each `tasks[]`/`chain[]` step, as `provider/model-id`. Precedence is `step > call > agent > parent`: a step's own `model` wins, a call-level `model` is the default for every step, an agent's frontmatter `model` beats the parent session, and with none of them the child inherits the parent's model. One `tasks[]` call can therefore fan out to children on different models — a cheap model for exploration, an expensive one for the review — without editing any agent file. This is explicit selection, not routing or fallback: the model is never substituted automatically, so the cost ceiling stays predictable (Q94 rejects fallback for exactly that reason). Pinned by `tests/tool.test.ts`, `tests/runner.test.ts`, `tests/forks.test.ts` and the harness scenario "per-step model (Q95)".
+
+### Changed
+- **Version bumped to `1.0.0`** (semver, F18). The contract is frozen; a breaking contract change bumps major.
+- **Distribution**: `pi install npm:pi-agent-brief` as primary channel, `pi install git:<url>` as fallback (F2). `package.json` carries `files`, `pi.extensions`, `repository`, `homepage`, `bugs` and the `pi-package` keyword.
+- **No git tag and no GitHub release** (Q93). The changelog entry is the release record; the npm publish is done by the human.
+
 ## [0.8.0] — 2026-12-20
 
 ### Breaking changes

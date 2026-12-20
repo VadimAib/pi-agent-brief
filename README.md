@@ -3,7 +3,7 @@
 Brief an isolated agent, get a bounded digest back — with an optional hard cost ceiling.
 
 `pi-agent-brief` is a Pi extension that delegates work to isolated Pi sessions and returns
-a bounded, costed result. It exposes **one tool, `brief`**, with three modes:
+a bounded, costed result. It exposes **one tool, `agent`**, with three modes:
 
 - `task` — one child session runs one task
 - `tasks` — up to 8 independent tasks, four at a time by default
@@ -27,37 +27,37 @@ pi -ne -e ./index.ts   # loads the checkout in a throwaway session
 `-ne` skips extension discovery, so an installed copy of this package cannot conflict with
 the checkout. Once published: `pi install npm:pi-agent-brief`.
 
-The extension registers the `brief` tool, the `/agents` command and the `/brief-cancel`
+The extension registers the `agent` tool, the `/agents` command and the `/agent-cancel`
 command. Two flags control the session budget; a third sets how many children run at once:
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--brief-max-tokens` | Per-session token ceiling | unlimited |
-| `--brief-max-cost-usd` | Per-session USD ceiling, enforced only when the provider reports cost | none |
-| `--brief-max-concurrent` | Concurrent children in `tasks[]`, clamped to the 8-step ceiling | `4` |
+| `--agent-max-tokens` | Per-session token ceiling | unlimited |
+| `--agent-max-cost-usd` | Per-session USD ceiling, enforced only when the provider reports cost | none |
+| `--agent-max-concurrent` | Concurrent children in `tasks[]`, clamped to the 8-step ceiling | `4` |
 
 Example:
 
 ```bash
-pi -ne -e ./index.ts --brief-max-tokens 200000 --brief-max-cost-usd 0.50
+pi -ne -e ./index.ts --agent-max-tokens 200000 --agent-max-cost-usd 0.50
 ```
 
 ---
 
-## Using the `brief` tool
+## Using the `agent` tool
 
 Exactly one of `task`, `tasks` or `chain` is required:
 
 ```ts
-brief({ task: "Read src/index.ts and summarise the wiring" })
-brief({ agent: "scout", task: "Survey the dependency tree for unused packages" })
-brief({
+agent({ task: "Read src/index.ts and summarise the wiring" })
+agent({ agent: "scout", task: "Survey the dependency tree for unused packages" })
+agent({
   tasks: [
     { agent: "scout", task: "List every test file under tests/", label: "inventory" },
     { agent: "reviewer", task: "Check each test file has a matching source module", label: "coverage" },
   ],
 })
-brief({
+agent({
   chain: [
     { agent: "scout", task: "Find the three slowest functions in src/", label: "find" },
     { agent: "reviewer", task: "Propose optimisations for the functions above", label: "fix" },
@@ -70,14 +70,15 @@ brief({
   `reviewer` (read-only review, armed with the `review-checklist` skill). Your own agents
   live in `.pi/agents/<name>.md` in the project, or in the global agent directory, and
   shadow a same-named shipped agent. List them with `/agents`. A child inherits the
-  parent session's model and thinking level when the agent does not set `model` or
-  `thinking`; a shipped agent sets neither, so it runs on the model you are already
-  using. The model sees the full agent list in a `brief_catalog` system-prompt section
+  parent session's model and thinking level when neither the call, the step nor the agent
+  sets `model` or `thinking`; a shipped agent sets neither, so it runs on the model you
+  are already using unless you pass `model` on the call or on a step (Q95). The model sees
+  the full agent list in a `agent_catalog` system-prompt section
   (name, description, tools, default skills), so it can pick an agent without calling
   `/agents` first. Skills are listed natively by Pi's `<skills>` section; the catalog adds
-  the line that connects them to `brief({skills: [...]})`.
+  the line that connects them to `agent({skills: [...]})`.
 - `tasks` accepts up to 8 steps; `chain` accepts up to 8 steps. Four run concurrently by
-  default (`--brief-max-concurrent`, clamped to 8) — except that steps whose agent can
+  default (`--agent-max-concurrent`, clamped to 8) — except that steps whose agent can
   write (`write`, `edit`, `bash`, or no tool restriction at all) are serialized among
   themselves, so two children never write to one tree at once. Read-only steps keep full
   concurrency. A step may set `writes: false` to opt out when the caller knows the task
@@ -96,6 +97,15 @@ brief({
 - `context` is a call-scoped block prepended to the child prompt: task scope, check
   command, known facts. It does not duplicate `AGENTS.md`, which Pi injects as repository
   context automatically.
+- `model` picks the model a child runs on, as `provider/model-id`. It is accepted on the
+  call and on each `tasks[]`/`chain[]` step, and layers the same way the ceilings do:
+  **step > call > agent > parent**. A step's own `model` wins; a call-level `model` is the
+  default for every step; an agent's `model` field (frontmatter) beats the parent session;
+  and with none of them the child inherits the parent's model. So one `tasks[]` call can
+  fan out to children on different models — a cheap model for exploration, an expensive
+  one for the review — without editing any agent file. This is explicit selection, not
+  routing or fallback: the model is never substituted automatically, so the cost ceiling
+  stays predictable.
 - `maxTokens` and `maxCostUsd` set a per-child ceiling; they layer over the agent's
   `.md` values over the global constant (step > call > agent > global). A `tasks[]`/`chain[]`
   step may carry its own `maxTokens`/`maxCostUsd`, giving that child its own isolated
@@ -119,17 +129,17 @@ brief({
   session, and steps after it start fresh. `resumedStepIndex` without `resume` is a load
   error, and an index outside the step range is rejected. The session budget stays shared,
   so a resume cannot bypass the ceiling; the per-call budget is new.
-- `background: true` runs the call in the background: `brief` returns a `jobId` immediately
-  without waiting, and `brief-result` collects the digest when ready. Use it for long
+- `background: true` runs the call in the background: `agent` returns a `jobId` immediately
+  without waiting, and `agent-result` collects the digest when ready. Use it for long
   exploration or review work that should not block the parent turn. While the job runs,
-  `brief-result` reports `status: "running"`; when finished it returns the full digest
-  envelope. A failed job reports its error. `brief-result({ jobId, cancel: true })` stops a
+  `agent-result` reports `status: "running"`; when finished it returns the full digest
+  envelope. A failed job reports its error. `agent-result({ jobId, cancel: true })` stops a
   running job: its children are aborted, and the job is reported as `cancelled` instead of
   coming back as `completed` when the last child returns. A background job is deliberately
   not tied to the tool call's abort signal, because it outlives that call — `cancel` is how
   you stop it. Completed, failed and cancelled jobs are dropped from memory after
   collection, and at most 1000 jobs are held (the oldest is evicted). Each job
-  also leaves a durable record, so after a restart `brief-result` still knows the job: one
+  also leaves a durable record, so after a restart `agent-result` still knows the job: one
   that was running is reported as `interrupted`, and one that had completed reports its
   metadata and `session` path (the digest itself is not retained — the child's session file
   holds the conversation).
@@ -177,14 +187,14 @@ While the call runs, a widget above the editor shows the launch view: one row pe
 from the moment it starts, so four children are four rows, not one line:
 
 ```
-brief · session 14000 tokens
+agent · session 14000 tokens
 ▸ survey (scout) · 12s
 ▸ review (reviewer) · 8s
 ✓ inventory (scout) · 3400 tokens
 ```
 
 The widget is a UI surface, not a message: it costs no context tokens. The three surfaces
-are deliberate: **widget = launch**, **`brief-step` entry = result**, **tool result =
+are deliberate: **widget = launch**, **`agent-step` entry = result**, **tool result =
 what the model reads**.
 
 Fields:
@@ -237,22 +247,22 @@ The host auto-compacts when a child reaches the model's context window (default
 continues on a compacted context. The spend counter does **not** reset: `tokens` and the
 session total keep accumulating, and a ceiling still counts the whole run. `ctx=` drops
 after compaction because it is the context fill, not the spend. The summarisation call
-itself is counted too: the host reports it on `compaction_end`, and `brief` adds it to the
+itself is counted too: the host reports it on `compaction_end`, and `agent` adds it to the
 same accumulators.
 
-### Stopping a background job: `/brief-cancel`
+### Stopping a background job: `/agent-cancel`
 
 A foreground run is stopped with Esc: the parent turn aborts, the signal reaches every
 child, and a `chain` starts no further step. A background job deliberately outlives that
 signal, so it has its own command:
 
 ```
-/brief-cancel
+/agent-cancel
 ```
 
 It lists the running jobs and offers each one plus `cancel all`. Cancelling aborts the
 job's controller, which aborts its children, and records the job as `cancelled` — a
-cancelled job never comes back as `completed` when its last child returns. `/brief-cancel`
+cancelled job never comes back as `completed` when its last child returns. `/agent-cancel`
 stops the job.
 
 ---
@@ -268,7 +278,7 @@ are a load error, never ignored.
 | `description` | Required. What the agent is for. |
 | `tools` | Tool allowlist for the child. `none` or empty means no tools. |
 | `disallowed_tools` | Tools removed from the inherited set. |
-| `model` | Exact `provider/modelId`; fuzzy resolution is out. Omitted: inherits the parent session's model. |
+| `model` | Exact `provider/modelId`; fuzzy resolution is out. Omitted: inherits the parent session's model. A call-level or step-level `model` overrides it (Q95). |
 | `thinking` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`. |
 | `prompt_mode` | `replace` (default) or `append` the system prompt. |
 | `extensions` | `true` (default) inherits MCP/extension tools; `false` or a list. |
@@ -289,7 +299,7 @@ to be copied into `.pi/` first.
 - **Agents** — `scout` (read-only exploration), `worker` (general-purpose, no domain: the
   role goes in the task), `reviewer` (read-only review, armed with the
   `review-checklist` skill). Project and global agents shadow same-named shipped ones.
-- **`/implement-and-review <task>`** — a prompt template that drives `brief`: a two-step
+- **`/implement-and-review <task>`** — a prompt template that drives `agent`: a two-step
   chain (worker implements, reviewer reviews the output), at most two fix rounds, then a
   report of every envelope line and the open issues.
 - **`review-checklist`** — the skill the reviewer follows: correctness, edge cases, error
@@ -331,7 +341,7 @@ agent's `maxCostUsd`. A step's own `maxTokens`/`maxCostUsd` wins over the call-l
   will cross on the first tool-result turn and abort immediately, so pick a ceiling that
   leaves room for at least two turns.
 - **A session that is already over its ceiling refuses to start**, naming the figure and the
-  flag (`brief-max-tokens` or `brief-max-cost-usd`). This only applies when a session
+  flag (`agent-max-tokens` or `agent-max-cost-usd`). This only applies when a session
   ceiling is set; with the default there is nothing to exhaust. There is no override
   parameter — the model cannot raise its own ceiling.
 - The session budget lives in a durable `appendEntry` record, not in message sums, so
@@ -343,7 +353,7 @@ A `tasks[]` or `chain[]` step may carry its own `maxTokens`/`maxCostUsd`, giving
 child its own isolated ceiling:
 
 ```ts
-brief({
+agent({
   tasks: [
     { agent: "scout", task: "Survey the tree", label: "survey", maxTokens: 50_000 },
     { agent: "reviewer", task: "Review the output", label: "review", maxTokens: 100_000 },
@@ -360,7 +370,7 @@ starting.
 The call-level `maxTokens` is the default for *each* child, not a total that the steps
 share. To give four children 4 000 each, pass `maxTokens: 4000` once; to give them
 different ceilings, set `maxTokens` on each step. The session ceiling
-(`--brief-max-tokens`, unlimited by default) is the total.
+(`--agent-max-tokens`, unlimited by default) is the total.
 
 ---
 
@@ -415,7 +425,7 @@ Defined in `src/permissions.ts`, not borrowed from a library:
 ## Checkout plus an installed copy
 
 If the package is installed under `~/.pi/agent/npm` and you run the checkout with
-`pi -ne -e ./index.ts`, a child spawned by `brief` used to fail with `Tool "brief"
+`pi -ne -e ./index.ts`, a child spawned by `agent` used to fail with `Tool "agent"
 conflicts with <checkout>`: the parent's `-ne` does not reach the child, and the shipped
 agents have `extensions: true`, so the child discovered the installed copy. Fixed in Q88:
 `isCheckoutEntry` detects a checkout (not under the agent dir or `cwd/.pi/extensions`) and
@@ -426,9 +436,10 @@ host's path-based conflict check does not fire.
 ## What's not in v1
 
 A full interactive widget/fleet view (the small launch widget is in, Q87), `steer` as a
-`brief` *tool parameter*, workflow engine, fan-out over a list, iterate-until criterion,
-worktree management, nested delegation, model fallback chains, benchmark-informed model
-selection, and a `resume` viewer.
+`agent` *tool parameter*, workflow engine, fan-out over a list, iterate-until criterion,
+worktree management, nested delegation, model fallback chains (Q94), benchmark-informed
+model selection, and a `resume` viewer. Explicit per-step model selection **is** in (Q95);
+only automatic fallback and benchmark-driven routing are out.
 Automated integration via `pi-coding-agent-test` is rejected (Q89): it pulls `playwright`
 and `node-pty` for one or two scenarios. The real-spawn gap is covered by the smoke test
 and the e2e matrix; the TUI overlay and widget stay manually verified.

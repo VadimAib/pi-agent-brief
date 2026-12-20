@@ -22,7 +22,6 @@
 
 import { describe, expect, it, vi } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { emptyBudget } from "../src/budget.ts";
 import type { RunOutcome, RunRequest } from "../src/runner.ts";
 import { executePlan, planBrief, type DispatchDeps } from "../src/tool.ts";
 
@@ -41,7 +40,7 @@ vi.mock("../src/runner.ts", async (importOriginal) => {
   return { ...actual, runChild: mocks.runChild, createClient: mocks.createClient };
 });
 
-import briefExtension from "../src/index.ts";
+import agentExtension from "../src/index.ts";
 
 function agent(name: string, extra: Partial<AgentConfig> = {}): AgentConfig {
   return {
@@ -74,13 +73,11 @@ function outcome(text: string, tokens = 100): RunOutcome {
  * shared session counter the way the real runner does (`src/runner.ts:409-410`): usage
  * arrives after the child has already spent.
  */
-function ceilingHarness(opts: { sessionMaxTokens: number; startTokens: number }) {
+function ceilingHarness(opts: { sessionMaxTokens: number }) {
   const requests: RunRequest[] = [];
-  const counter = { state: { ...emptyBudget(), tokens: opts.startTokens }, reserved: 0 };
   const deps: DispatchDeps = {
     cwd: "/project",
     sessionLimits: { maxTokens: opts.sessionMaxTokens },
-    counter,
     maxConcurrent: 4,
     // Read-only agent: a writer would serialize through the Q50 mutex and hide the race.
     resolveAgent: (name) => agent(name, { tools: ["read"] }),
@@ -92,13 +89,11 @@ function ceilingHarness(opts: { sessionMaxTokens: number; startTokens: number })
       // (src/runner.ts:409-410), long after the step started. Yielding here models that
       // gap, so every lane reaches the check before any spend is recorded.
       await Promise.resolve();
-      const spend = request.callLimits.maxTokens;
-      counter.state = { ...counter.state, tokens: counter.state.tokens + spend };
-      return outcome("done", spend);
+      return outcome("done", request.callLimits.maxTokens);
     },
     now: () => 0,
   };
-  return { deps, requests, counter };
+  return { deps, requests };
 }
 
 describe("C1 — does the session ceiling hold under tasks[] concurrency? (Q70)", () => {
@@ -107,10 +102,7 @@ describe("C1 — does the session ceiling hold under tasks[] concurrency? (Q70)"
     // (2 500) from the session budget, so 4 concurrent steps can all start with only
     // 10 000 reserved. Each child is independently capped at its own callLimits.maxTokens
     // by runChild (src/runner.ts), not by upfront reservation.
-    const { deps, requests, counter } = ceilingHarness({
-      sessionMaxTokens: 200_000,
-      startTokens: 0,
-    });
+    const { deps, requests } = ceilingHarness({ sessionMaxTokens: 200_000 });
     const planned = planBrief({ tasks: [{ task: "a" }, { task: "b" }, { task: "c" }, { task: "d" }] });
     if ("error" in planned) throw new Error(planned.error);
 
@@ -125,18 +117,42 @@ describe("C1 — does the session ceiling hold under tasks[] concurrency? (Q70)"
     for (const request of requests) {
       expect(request.callLimits.maxTokens).toBeGreaterThanOrEqual(150_000);
     }
-    // The session counter records all spend; runChild aborts children that cross it mid-run.
-    // The exact figure depends on each child's effective ceiling, so the guarantee is that
-    // the counter exceeds the session ceiling, not a fixed sum.
-    expect(counter.state.tokens).toBeGreaterThan(deps.sessionLimits.maxTokens);
+    // Each child reports its own tokens (individual counters, not a shared session counter).
+    for (const outcome of result.outcomes) {
+      expect(outcome.tokens).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("TD-7 — withReservation restores captured value (withReservation bug fix)", () => {
+  it("releases reservation after concurrent steps so a second batch can start", async () => {
+    // TD-7: withReservation must restore the reserved value captured before `await`,
+    // not recompute it in `finally`. Under parallel steps, recompute can corrupt the
+    // session reservation counter. Two batches of concurrent steps must both start.
+    const { deps, requests } = ceilingHarness({ sessionMaxTokens: 200_000 });
+
+    // First batch: 4 concurrent steps
+    const planned1 = planBrief({ tasks: [{ task: "a" }, { task: "b" }, { task: "c" }, { task: "d" }] });
+    if ("error" in planned1) throw new Error(planned1.error);
+    const result1 = await executePlan(planned1.plan, deps);
+    expect(result1.refused).toBeUndefined();
+    expect(requests).toHaveLength(4);
+
+    // Second batch: if the reservation counter was corrupted by the first batch,
+    // these steps would be refused because reserved tokens were never released.
+    const planned2 = planBrief({ tasks: [{ task: "e" }, { task: "f" }] });
+    if ("error" in planned2) throw new Error(planned2.error);
+    const result2 = await executePlan(planned2.plan, deps);
+    expect(result2.refused).toBeUndefined();
+    expect(requests).toHaveLength(6);
   });
 });
 
 describe("C2 — does a step refuse to start below the child's fixed cost? (Q70)", () => {
   it("refuses when the remaining budget cannot cover the measured fixed cost", async () => {
-    // The measured child fixed cost is 1 900-2 500 tokens (.dev/ARCHITECTURE.md, "Token
-    // budget"). One token of headroom is far below it, so the step is refused, not started.
-    const { deps, requests } = ceilingHarness({ sessionMaxTokens: 200_000, startTokens: 199_999 });
+    // The measured child fixed cost is 1 900-2 500 tokens. One token of headroom is far
+    // below it, so the step is refused, not started.
+    const { deps, requests } = ceilingHarness({ sessionMaxTokens: 2_000 });
     const planned = planBrief({ task: "a" });
     if ("error" in planned) throw new Error(planned.error);
 
@@ -179,7 +195,7 @@ function makeApi(): Api {
     events: { on: vi.fn(), emit: vi.fn() },
     ui: { notify: vi.fn() },
   };
-  return { api, handlers, tool: (name = "brief") => definitions[name], commands };
+  return { api, handlers, tool: (name = "agent") => definitions[name], commands };
 }
 
 const ctx = {
@@ -191,22 +207,22 @@ const ctx = {
 
 async function setup(branch: unknown[] = []): Promise<Api> {
   const made = makeApi();
-  briefExtension(made.api);
+  agentExtension(made.api);
   await made.handlers.session_start![0]!({}, { ...ctx, sessionManager: { getBranch: () => branch } });
   return made;
 }
 
 describe("C3 — is there a read surface for accumulated session spend?", () => {
-  it("registers /brief-cancel alongside /agents (Q85)", async () => {
+  it("registers /agent-cancel alongside /agents (Q85)", async () => {
     const { commands } = await setup();
-    expect(commands).toEqual(["agents", "brief-cancel"]);
+    expect(commands).toEqual(["agents", "agent-cancel"]);
   });
 });
 
 describe("C4 — do background jobs survive a parent restart?", () => {
   const jobEntry = (data: Record<string, unknown>) => ({
     type: "custom",
-    customType: "agent-brief:job",
+    customType: "agent:job",
     data,
   });
 
@@ -222,11 +238,11 @@ describe("C4 — do background jobs survive a parent restart?", () => {
       ctx,
     );
     const jobId = started.structuredContent.jobId as string;
-    expect(jobId).toMatch(/^brief-/);
+    expect(jobId).toMatch(/^agent-/);
 
     // The branch a crashed parent leaves behind: the `running` record appended at start.
     const second = await setup([jobEntry({ jobId, status: "running", at: 1 })]);
-    const collected = await second.tool("brief-result").execute(
+    const collected = await second.tool("agent-result").execute(
       "call-2",
       { jobId },
       undefined,
@@ -239,11 +255,11 @@ describe("C4 — do background jobs survive a parent restart?", () => {
   });
 
   it("keeps a completed job's metadata but not its digest", async () => {
-    const jobId = "brief-1-abc";
+    const jobId = "agent-1-abc";
     const second = await setup([
       jobEntry({ jobId, status: "completed", label: "scout", tokens: 42, sessionFile: "/s.jsonl", at: 2 }),
     ]);
-    const collected = await second.tool("brief-result").execute(
+    const collected = await second.tool("agent-result").execute(
       "call-2",
       { jobId },
       undefined,

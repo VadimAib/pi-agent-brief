@@ -22,7 +22,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RpcClient, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig, ThinkingLevel } from "./agents.ts";
-import { emptyBudget, recordUsage, addUsage, type BudgetScope, type BudgetState, type UsageLike, type UsageTotals } from "./budget.ts";
+import { emptyBudget, recordUsage, addUsage, type BudgetScope, type BudgetState, type UsageTotals } from "./budget.ts";
 import { parsePermissionRules, type PermissionRule } from "./permissions.ts";
 import type { BriefStatus } from "./result.ts";
 
@@ -103,7 +103,7 @@ export function writeRulesFile(rules: readonly PermissionRule[], cwd: string): R
 
 /**
  * Read the rules on the child side. `undefined` means the variable was not set, which is
- * the normal case for a child that was not started by `brief`.
+ * the normal case for a child that was not started by `agent`.
  */
 export function readRulesFile(
   path: string | undefined,
@@ -184,16 +184,22 @@ export interface ParentDefaults {
 }
 
 /**
- * The model a child runs on: its own `model` field, else the parent's model.
+ * The model a child runs on, most specific layer first (Q95):
+ *
+ *   1. the step's or call's explicit `model` (passed as `override`),
+ *   2. the agent's own `model` field,
+ *   3. the parent session's model.
  *
  * The official example inherits the dispatching session's model, and a shipped agent
- * carries no `model` field, so without inheritance `brief` runs on whatever the child's
+ * carries no `model` field, so without inheritance `agent` runs on whatever the child's
  * default settings happen to be - which can be a different model or an invalid one.
  */
 export function resolveChildModel(
   agent: AgentConfig,
   parent: ParentDefaults,
+  override?: string,
 ): { provider: string; model: string } | undefined {
+  if (override !== undefined) return splitModel(override);
   if (agent.model !== undefined) return splitModel(agent.model);
   return parent.model;
 }
@@ -223,7 +229,7 @@ export function resolveChildThinking(
  * The installed copy (under the agent dir) and a project install (under `.pi/extensions`)
  * are discovered by the child at the same path, so they do not conflict. A checkout loaded
  * with `-e` is not discovered; without `-ne` the child discovers the installed copy and the
- * host rejects the duplicate `brief` tool and flags.
+ * host rejects the duplicate `agent` tool and flags.
  */
 export function isCheckoutEntry(entry: string, agentDir: string, cwd: string): boolean {
   const resolved = resolve(entry);
@@ -261,6 +267,23 @@ export function buildArgs(
 }
 
 /**
+ * The variables the child may inherit from the parent's environment (TD-privacy-5).
+ *
+ * Only the `PI_*` namespace is safe to pass through: that is Pi's own configuration
+ * (proxy model, base URL, the `PI_AGENT_BRIEF_*` flags this extension sets) and
+ * `PI_AGENT_BRIEF_RULES`, which names the rules file the child must read. Everything else
+ * — caller-side tokens, git credentials, provider API keys outside the `PI_` namespace —
+ * stays out of the child session and its logs.
+ */
+export function childEnv(parentEnv: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parentEnv)) {
+    if (key.startsWith("PI_")) out[key] = value;
+  }
+  return out;
+}
+
+/**
  * Build a child client. The rules file is written here, so the child reads exactly the
  * rules this call was authorised with, and cleaned up when the child stops.
  *
@@ -273,13 +296,14 @@ export function createClient(
   cwd: string,
   parent: ParentDefaults = {},
   extensionPath?: string,
+  modelOverride?: string,
 ): ChildClient {
   const handoff = writeRulesFile(agent.permissions ?? [], cwd);
   const cliPath = resolveHostCliPath();
-  const model = resolveChildModel(agent, parent);
+  const model = resolveChildModel(agent, parent, modelOverride);
   const thinking = resolveChildThinking(agent, parent);
   const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+    ...childEnv(process.env as Record<string, string>),
     ...handoff.env,
   };
   if (agent.temperature !== undefined) env.PI_AGENT_BRIEF_TEMPERATURE = String(agent.temperature);
@@ -362,7 +386,7 @@ export function compactionUsage(event: unknown): UsageTotals | undefined {
  * `RpcClient.waitForIdle` defaults to 60 000 ms and **rejects** when it fires, so calling it
  * without an argument made the host's default the real ceiling: every child that worked for
  * more than a minute ended as `error`, with no session file and its tokens already spent
- * (Q76). `brief` owns the policy instead — the stop comes from the caller's abort signal or
+ * (Q76). `agent` owns the policy instead — the stop comes from the caller's abort signal or
  * from `timeoutMs`, and the host timer is pushed out of reach.
  */
 export const IDLE_WAIT_MAX_MS = 2_147_483_647;
@@ -419,8 +443,10 @@ export interface RunRequest {
   /** Per-session ceiling. */
   sessionLimits: BudgetScope;
   /**
-   * Shared by reference, not by value: `tasks[]` runs four children at once, and a copy
-   * per run would let each one spend the whole session budget independently.
+   * Individual counter for this child: each step gets its own `SessionCounter` so a
+   * `tasks[]`/`chain[]` step cannot spend another child's budget. Session-level ceiling
+   * is enforced by the parent aggregating finished steps' spend (see `executePlan` in
+   * `tool.ts`).
    */
   counter: SessionCounter;
   timeoutMs?: number;
@@ -433,6 +459,9 @@ export interface RunRequest {
   resume?: string;
   /** Call-scoped context prepended to the child prompt (Q68). */
   context?: string;
+  /** Effective model for this child (step > call > agent > parent, Q95). Absent keeps
+   *  the agent/parent inheritance resolved by `createClient`. */
+  model?: string;
   client: ChildClient;
   skillPointers?: readonly string[];
 }

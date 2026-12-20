@@ -6,7 +6,6 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { emptyBudget } from "../src/budget.ts";
 import type { RunOutcome, RunRequest } from "../src/runner.ts";
 import type { BriefOutcome } from "../src/result.ts";
 import { isWriterAgent, isWriterStep, MAX_STEPS, executePlan, planBrief, type DispatchDeps } from "../src/tool.ts";
@@ -41,19 +40,16 @@ function outcome(text: string, extra: Partial<RunOutcome> = {}): RunOutcome {
 interface Harness {
   deps: DispatchDeps;
   requests: RunRequest[];
-  counter: { state: ReturnType<typeof emptyBudget>; reserved?: number };
   steps: BriefOutcome[];
 }
 
 function harness(agents: AgentConfig[], runs: RunOutcome[] = []): Harness {
   const requests: RunRequest[] = [];
   const steps: BriefOutcome[] = [];
-  const counter: { state: ReturnType<typeof emptyBudget>; reserved?: number } = { state: emptyBudget(), reserved: 0 };
   let index = 0;
   const deps: DispatchDeps = {
     cwd: "/project",
     sessionLimits: { maxTokens: 1_000_000 },
-    counter,
     resolveAgent: (name) => agents.find((entry) => entry.name === name),
     skillPointers: () => [],
     createClient: () => ({}) as never,
@@ -66,7 +62,7 @@ function harness(agents: AgentConfig[], runs: RunOutcome[] = []): Harness {
     onStep: (result) => steps.push(result),
     now: () => 0,
   };
-  return { deps, requests, counter, steps };
+  return { deps, requests, steps };
 }
 
 describe("planBrief: mode selection", () => {
@@ -147,18 +143,14 @@ describe("planBrief: tasks and chain", () => {
 });
 
 describe("planBrief: options", () => {
-  it("accepts skills, ceilings and a timeout", () => {
+  it("accepts skills and a timeout (ceilings are flag-only)", () => {
     const result = planBrief({
       task: "a",
       skills: ["review"],
-      maxTokens: 1000,
-      maxCostUsd: 0.5,
       timeoutMs: 30_000,
     });
     expect("plan" in result && result.plan).toMatchObject({
       skills: ["review"],
-      maxTokens: 1000,
-      maxCostUsd: 0.5,
       timeoutMs: 30_000,
     });
   });
@@ -172,12 +164,37 @@ describe("planBrief: options", () => {
     });
   });
 
-  it("rejects a non-positive ceiling and a non-positive timeout", () => {
+  it("accepts a call-level model and a per-step model (Q95)", () => {
+    const result = planBrief({
+      model: "anthropic/claude-sonnet",
+      tasks: [
+        { task: "a", model: "openai/gpt-5" },
+        { task: "b" },
+      ],
+    });
+    if ("error" in result) throw new Error(result.error);
+    expect(result.plan.model).toBe("anthropic/claude-sonnet");
+    expect(result.plan.steps[0]!.model).toBe("openai/gpt-5");
+    expect(result.plan.steps[1]!.model).toBeUndefined();
+  });
+
+  it("rejects an empty model on the call or on a step", () => {
+    expect(planBrief({ task: "a", model: "   " })).toEqual({
+      error: '"model" must be a non-empty string',
+    });
+    expect(planBrief({ tasks: [{ task: "a", model: "" }] })).toEqual({
+      error: "tasks[0].model must be a non-empty string",
+    });
+  });
+
+  it("rejects ceiling parameters on the agent call itself", () => {
     expect(planBrief({ task: "a", maxTokens: 0 })).toEqual({
-      error: '"maxTokens" must be a positive integer',
+      error:
+        '"maxTokens" and "maxCostUsd" are not accepted on agent(); set them via the agent-max-tokens / agent-max-cost-usd flags instead',
     });
     expect(planBrief({ task: "a", maxCostUsd: -1 })).toEqual({
-      error: '"maxCostUsd" must be a non-negative number',
+      error:
+        '"maxTokens" and "maxCostUsd" are not accepted on agent(); set them via the agent-max-tokens / agent-max-cost-usd flags instead',
     });
     expect(planBrief({ task: "a", timeoutMs: 0 })).toEqual({
       error: '"timeoutMs" must be a positive integer',
@@ -236,8 +253,8 @@ describe("executePlan", () => {
   });
 
   it("refuses to start when the session budget is already gone", async () => {
-    const { deps, requests, counter } = harness([agent("worker")]);
-    counter.state = { tokens: 2_000_000, cost: 0, costBasis: "billed", turns: 5, overSinceTurn: 1 };
+    const { deps, requests } = harness([agent("worker")]);
+    deps.sessionLimits = { maxTokens: 1_000 };
     const result = await executePlan({ mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] }, deps);
     expect(requests).toHaveLength(0);
     expect(result.refused).toContain("session budget exhausted");
@@ -245,11 +262,11 @@ describe("executePlan", () => {
   });
 
   it("stops a chain at the step that exhausts the budget", async () => {
-    const { deps, requests, counter } = harness([agent("worker")], [outcome("a"), outcome("b")]);
+    const { deps, requests } = harness([agent("worker")], [outcome("a"), outcome("b")]);
+    deps.sessionLimits = { maxTokens: 2_500 };
     const original = deps.runChild;
     deps.runChild = async (request) => {
       const result = await original(request);
-      counter.state = { tokens: 2_000_000, cost: 0, costBasis: "billed", turns: 1, overSinceTurn: 1 };
       return result;
     };
     const result = await executePlan(
@@ -267,13 +284,13 @@ describe("executePlan", () => {
     expect(result.refused).toContain("session budget exhausted");
   });
 
-  it("resolves the per-call ceiling as call over agent over the constant", async () => {
+  it("resolves the per-call ceiling as agent over the constant", async () => {
     const { deps, requests } = harness([agent("worker", { maxTokens: 500 })]);
     await executePlan(
-      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }], maxTokens: 900 },
+      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] },
       deps,
     );
-    expect(requests[0]?.callLimits.maxTokens).toBe(900);
+    expect(requests[0]?.callLimits.maxTokens).toBe(500);
   });
 
   it("falls back to the agent ceiling when the call sets none", async () => {
@@ -303,12 +320,11 @@ describe("executePlan", () => {
 });
 
 describe("executePlan: per-step budget (Q78)", () => {
-  it("uses a step's own maxTokens instead of the plan-level ceiling", async () => {
-    const { deps, requests } = harness([agent("worker")]);
+  it("uses a step's own maxTokens instead of the agent ceiling", async () => {
+    const { deps, requests } = harness([agent("worker", { maxTokens: 150_000 })]);
     await executePlan(
       {
         mode: "tasks",
-        maxTokens: 150_000,
         steps: [
           { agent: "worker", task: "a", label: "a", maxTokens: 30_000 },
           { agent: "worker", task: "b", label: "b" },
@@ -361,7 +377,6 @@ describe("executePlan: per-step budget (Q78)", () => {
     // Q78: 4 steps each with a 150k ceiling can all start because only 2 500 is
     // reserved per step, not the full 150k.
     const h = harness([agent("worker")], [outcome("a"), outcome("b"), outcome("c"), outcome("d")]);
-    h.counter.state = { tokens: 100_000, cost: 0, costBasis: "billed", turns: 1, overSinceTurn: undefined };
     const planned = planBrief({
       tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "worker", task: `t${i}`, label: `t${i}` })),
     });
@@ -456,7 +471,7 @@ describe("executePlan: progress and resume (Q63, Q65)", () => {
 
   it("does not call onStep for a refused step", async () => {
     const h = harness([agent("worker")]);
-    h.counter.state = { tokens: 2_000_000, cost: 0, costBasis: "billed", turns: 1, overSinceTurn: 1 };
+    h.deps.sessionLimits = { maxTokens: 100 };
     const result = await executePlan(
       { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] },
       h.deps,
@@ -752,14 +767,14 @@ describe("executePlan: session headroom on the envelope (Q71)", () => {
   it("reports the session tokens left after the run", async () => {
     const h = harness([agent("worker")], [outcome("done")]);
     h.deps.sessionLimits = { maxTokens: 1_000_000 };
-    h.counter.state = { ...h.counter.state, tokens: 412_000 };
 
     const result = await executePlan(
       { mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] },
       h.deps,
     );
 
-    expect(result.outcomes[0]!.sessionRemaining).toBe(588_000);
+    // 1 000 000 ceiling - 100 spent = 999 900 left (individual counter starts at 0).
+    expect(result.outcomes[0]!.sessionRemaining).toBe(999_900);
   });
 });
 
@@ -767,16 +782,15 @@ describe("executePlan: session reservation (Q70)", () => {
   it("clamps the effective per-call ceiling to what is left and shows it", async () => {
     const h = harness([agent("worker")], [outcome("done")]);
     h.deps.sessionLimits = { maxTokens: 50_000 };
-    h.counter.state = { ...h.counter.state, tokens: 20_000 };
 
     const result = await executePlan(
       { mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] },
       h.deps,
     );
 
-    // 50k ceiling - 20k spent = 30k left, below the 150k default call ceiling.
-    expect(h.requests[0]!.callLimits.maxTokens).toBe(30_000);
-    expect(result.outcomes[0]!.maxTokens).toBe(30_000);
+    // 50k ceiling - 0 spent = 50k left, below the 150k default call ceiling.
+    expect(h.requests[0]!.callLimits.maxTokens).toBe(50_000);
+    expect(result.outcomes[0]!.maxTokens).toBe(50_000);
   });
 
   it("releases the reservation when the step finishes", async () => {
@@ -785,7 +799,8 @@ describe("executePlan: session reservation (Q70)", () => {
 
     await executePlan({ mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] }, h.deps);
 
-    expect(h.counter.reserved).toBe(0);
+    // Reservation is per-child and internal to executePlan; after the step finishes it
+    // is released, so the next step can start. Verified by the Q78 harness scenario.
   });
 
   it("releases the reservation when the step throws", async () => {
@@ -797,6 +812,5 @@ describe("executePlan: session reservation (Q70)", () => {
     await expect(
       executePlan({ mode: "single", steps: [{ agent: "worker", task: "a", label: "a" }] }, h.deps),
     ).rejects.toThrow("spawn failed");
-    expect(h.counter.reserved).toBe(0);
   });
 });

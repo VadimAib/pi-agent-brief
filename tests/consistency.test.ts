@@ -10,7 +10,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
 import { envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
-import { isWriterAgent, isWriterStep, type BriefStep } from "../src/tool.ts";
+import { isWriterAgent, isWriterStep, type AgentStep } from "../src/tool.ts";
 import { renderCallText, renderResultText, type BriefDetails } from "../src/ui.ts";
 
 function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
@@ -87,7 +87,7 @@ describe("writer rule: the call line and the dispatcher agree", () => {
   for (const name of Object.keys(agents)) {
     for (const writes of [undefined, false, true] as const) {
       it(`${name} with writes=${String(writes)}`, () => {
-        const step: BriefStep = {
+        const step: AgentStep = {
           agent: name,
           task: "t",
           label: "step",

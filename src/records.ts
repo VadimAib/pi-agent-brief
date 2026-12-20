@@ -16,8 +16,8 @@ import { parseBudgetState, serializeBudget, type BudgetState, type UsageLike } f
 /** The host's `Usage`, reached through a package we actually declare. */
 export type HostUsage = UsageRecord["usage"];
 
-export const RUN_RECORD = "agent-brief:record";
-export const BUDGET_RECORD = "agent-brief:budget";
+export const RUN_RECORD = "agent:record";
+export const BUDGET_RECORD = "agent:budget";
 
 /** The per-run record. `at` is passed in, so this module never reads a clock. */
 export interface RunRecord {
@@ -58,6 +58,16 @@ export function appendChildUsage(
   sink.appendUsage(record);
 }
 
+/**
+ * Append one child's display block (Q80). `data` is shaped by the caller (`index.ts`
+ * builds it from `stepEntry(outcome)`), so this module stays free of the UI types in
+ * `ui.ts` — `records.ts` only owns the host call. The entry renders as its own block and
+ * never enters the LLM context; the digest is already in the tool result.
+ */
+export function appendStepEntry(sink: RecordSink, data: unknown): void {
+  sink.appendEntry("agent-step", data);
+}
+
 export function appendBudget(sink: RecordSink, state: BudgetState): void {
   sink.appendEntry(BUDGET_RECORD, serializeBudget(state));
 }
@@ -87,7 +97,7 @@ export function restoreBudget(
 /** Re-exported so callers do not have to reach into `budget.ts` for the accumulator type. */
 export type { BudgetState, UsageLike };
 
-export const JOB_RECORD = "agent-brief:job";
+export const JOB_RECORD = "agent:job";
 
 export type JobStatus = "running" | "completed" | "failed" | "interrupted" | "cancelled";
 

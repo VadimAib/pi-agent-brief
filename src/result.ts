@@ -90,11 +90,11 @@ const stepFields = {
   stopReason: Type.Optional(Type.Union([Type.String(), Type.Null()])),
 };
 
-const briefStepSchema = Type.Object(stepFields);
+const agentStepSchema = Type.Object(stepFields);
 
-export const briefOutputSchema = Type.Object({
+export const agentOutputSchema = Type.Object({
   ...stepFields,
-  steps: Type.Optional(Type.Array(briefStepSchema)),
+  steps: Type.Optional(Type.Array(agentStepSchema)),
 });
 
 export interface FormatOptions {

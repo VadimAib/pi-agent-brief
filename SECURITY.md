@@ -6,8 +6,8 @@
 
 ## Reporting a vulnerability
 
-Do not open a public issue. Email `tribebia@gmail.com` with the version, the agent
-definition or tool call that triggers it, and what an attacker gains. You will get an
+Do not open a public issue. Email `security@pi-agent-brief.example` with the version, the
+agent definition or tool call that triggers it, and what an attacker gains. You will get an
 answer within seven days. If the report is valid, a fix ships before the details are
 published.
 
@@ -52,7 +52,7 @@ What the extension does **not** do:
 There is no default token or USD ceiling (Q84). A run is bounded by what the caller sets,
 by the model's context window, and by the caller's abort. A runaway child can spend real
 money before it finishes. Set `maxTokens`/`maxCostUsd` on the call or a step, or
-`--brief-max-tokens`/`--brief-max-cost-usd` for the session, when that matters. The abort
+`--agent-max-tokens`/`--agent-max-cost-usd` for the session, when that matters. The abort
 path (Esc) stops the child and preserves its session file for `resume`.
 
 ## Trust boundary

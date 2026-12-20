@@ -11,6 +11,7 @@ import {
   BUDGET_RECORD,
   appendBudget,
   appendChildUsage,
+  appendStepEntry,
   readJobRecords,
   restoreBudget,
   restoreJobs,
@@ -73,6 +74,27 @@ describe("appendChildUsage", () => {
   });
 });
 
+describe("appendStepEntry (Q80)", () => {
+  it("appends the child's display block under type agent-step", () => {
+    const target = sink();
+    const data = {
+      label: "scout",
+      status: "ok",
+      tokens: 123,
+      maxTokens: null,
+      cost: 0.02,
+      contextPercent: 4,
+      sessionFile: "/sessions/x.jsonl",
+      sessionRemaining: 999877,
+      preview: "digest preview",
+      previewTruncated: false,
+    };
+    appendStepEntry(target, data);
+    expect(target.entries).toHaveLength(1);
+    expect(target.entries[0]).toEqual({ type: "agent-step", data });
+  });
+});
+
 describe("appendBudget / restoreBudget", () => {
   const state: BudgetState = {
     tokens: 1234,
@@ -115,14 +137,14 @@ describe("appendBudget / restoreBudget", () => {
 });
 
 describe("job records (Q72)", () => {
-  const entry = (data: unknown) => ({ type: "custom", customType: "agent-brief:job", data });
+  const entry = (data: unknown) => ({ type: "custom", customType: "agent:job", data });
 
   it("reads a valid job record and skips a malformed one", () => {
     const records = readJobRecords([
       entry({ jobId: "j1", status: "completed", label: "scout", tokens: 42, sessionFile: "/s.jsonl", at: 7 }),
       entry({ jobId: "j2", status: "nonsense", at: 1 }),
       entry({ status: "running" }),
-      { type: "custom", customType: "agent-brief:record", data: { jobId: "j3", status: "running" } },
+      { type: "custom", customType: "agent:record", data: { jobId: "j3", status: "running" } },
     ]);
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ jobId: "j1", status: "completed", tokens: 42, sessionFile: "/s.jsonl" });

@@ -28,7 +28,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
   getAgentDir: vi.fn(() => "/global/agents"),
 }));
 
-import briefExtension from "../src/index.ts";
+import agentExtension from "../src/index.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 function makeApi(): ExtensionAPI {
@@ -63,14 +63,14 @@ describe("F5 — no lifecycle events are emitted in v1", () => {
   it("wiring does not emit any events", () => {
     emitted.length = 0;
     const api = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     expect(emitted).toEqual([]);
     expect(api.events.emit).not.toHaveBeenCalled();
   });
 
   it("registers handlers for host events but never calls events.emit", () => {
     const api = makeApi();
-    briefExtension(api);
+    agentExtension(api);
     expect(api.on).toHaveBeenCalled();
     expect(api.registerTool).toHaveBeenCalled();
     expect(api.registerCommand).toHaveBeenCalled();

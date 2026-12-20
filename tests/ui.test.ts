@@ -38,42 +38,42 @@ function details(extra: Partial<BriefDetails> = {}): BriefDetails {
 describe("renderCallText", () => {
   it("shows the agent and a task preview", () => {
     expect(renderCallText({ agent: "scout", task: "summarise the auth flow" })).toBe(
-      'brief scout "summarise the auth flow"',
+      'agent scout "summarise the auth flow"',
     );
   });
 
   it("defaults to worker", () => {
-    expect(renderCallText({ task: "x" })).toBe('brief worker "x"');
+    expect(renderCallText({ task: "x" })).toBe('agent worker "x"');
   });
 
   it("names the steps and marks the ones that will be serialized", () => {
     expect(renderCallText({ tasks: [{}, {}] })).toBe(
-      "brief tasks 2: worker-1*, worker-2* (* = serialized)",
+      "agent tasks 2: worker-1*, worker-2* (* = serialized)",
     );
-    expect(renderCallText({ chain: [{}] })).toBe("brief chain 1: worker-1");
+    expect(renderCallText({ chain: [{}] })).toBe("agent chain 1: worker-1");
   });
 
   it("uses the step label, then the agent name, then the default", () => {
     expect(
       renderCallText({ tasks: [{ label: "doc-audit" }, { agent: "scout" }, {}] }),
-    ).toBe("brief tasks 3: doc-audit*, scout-2*, worker-3* (* = serialized)");
+    ).toBe("agent tasks 3: doc-audit*, scout-2*, worker-3* (* = serialized)");
   });
 
   it("does not mark a step that will run in parallel", () => {
     const isWriter = (name: string) => name === "worker";
     expect(
       renderCallText({ tasks: [{ agent: "scout" }, { agent: "worker" }] }, isWriter),
-    ).toBe("brief tasks 2: scout-1, worker-2* (* = serialized)");
+    ).toBe("agent tasks 2: scout-1, worker-2* (* = serialized)");
     expect(renderCallText({ tasks: [{ agent: "scout" }] }, isWriter)).toBe(
-      "brief tasks 1: scout-1",
+      "agent tasks 1: scout-1",
     );
   });
 
   it("lets an explicit writes flag override the agent", () => {
     const isWriter = () => true;
-    expect(renderCallText({ tasks: [{ writes: false }] }, isWriter)).toBe("brief tasks 1: worker-1");
+    expect(renderCallText({ tasks: [{ writes: false }] }, isWriter)).toBe("agent tasks 1: worker-1");
     expect(renderCallText({ tasks: [{ writes: true }] }, () => false)).toBe(
-      "brief tasks 1: worker-1* (* = serialized)",
+      "agent tasks 1: worker-1* (* = serialized)",
     );
   });
 
@@ -85,8 +85,8 @@ describe("renderCallText", () => {
   });
 
   it("survives malformed arguments, because it renders before validation", () => {
-    expect(renderCallText({ agent: 42, task: null })).toBe('brief worker ""');
-    expect(renderCallText({})).toBe('brief worker ""');
+    expect(renderCallText({ agent: 42, task: null })).toBe('agent worker ""');
+    expect(renderCallText({})).toBe('agent worker ""');
   });
 });
 
@@ -144,10 +144,10 @@ describe("buildCatalog (Q75)", () => {
       { ...agent("reviewer"), tools: ["read", "glob"], skills: ["review-checklist"] },
       { ...agent("worker"), skills: true },
     ]);
-    expect(catalog).toContain("Agents (pass to brief({agent: ...})):");
+    expect(catalog).toContain("Agents (pass to agent({agent: ...})):");
     expect(catalog).toContain("reviewer  reviewer does things; tools: read, glob; default skills: review-checklist");
     expect(catalog).toContain("worker    worker does things; tools: all tools");
-    expect(catalog).toContain("Skills listed in <skills> can be armed for a child via brief({skills: [...]}).");
+    expect(catalog).toContain("Skills listed in <skills> can be armed for a child via agent({skills: [...]}).");
   });
 
   it("does not print a default-skills clause when the agent has none", () => {
@@ -198,7 +198,7 @@ describe("createConversationStore", () => {
 
 describe("renderCallText: empty tasks", () => {
   it("does not leave a dangling colon", () => {
-    expect(renderCallText({ tasks: [] })).toBe("brief tasks 0");
+    expect(renderCallText({ tasks: [] })).toBe("agent tasks 0");
   });
 });
 
