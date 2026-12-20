@@ -40,7 +40,7 @@ import {
   runChild,
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
-import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps } from "./tool.ts";
+import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult } from "./tool.ts";
 import { agentsListing, buildCatalog, createConversationStore, renderCall, renderResult, usageReport, type BriefDetails } from "./ui.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
@@ -272,6 +272,97 @@ export default function briefExtension(pi: ExtensionAPI): void {
     },
   });
 
+  /**
+   * Active steps and jobs: a live view of what `brief` is doing right now.
+   * Populated by `onStepStart`/`onStepEnd` and by the background job lifecycle.
+   */
+  interface ActiveStep {
+    label: string;
+    agent: string;
+    status: "running" | "done";
+    startedAt: number;
+    /** Tokens spent so far (0 while running, final value once done). */
+    tokens?: number;
+    /** Context fill in percent, from the child's `getSessionStats()` once done. */
+    contextPercent?: number;
+  }
+  const activeSteps = new Map<string, ActiveStep>();
+  const activeJobs = new Map<string, { label?: string; startedAt: number; status: "running" }>();
+
+  function onStepStart(label: string, agent: string): void {
+    activeSteps.set(label, { label, agent, status: "running", startedAt: Date.now() });
+  }
+
+  function onStepEnd(
+    label: string,
+    tokens?: number,
+    contextPercent?: number,
+  ): void {
+    const step = activeSteps.get(label);
+    if (step === undefined) return;
+    activeSteps.set(label, {
+      ...step,
+      status: "done",
+      tokens,
+      ...(contextPercent === undefined ? {} : { contextPercent }),
+    });
+  }
+
+  /** How often the live progress ticker fires while steps run (ms). */
+  const PROGRESS_TICK_MS = 2000;
+
+  /** Render a one-line progress summary from the current active steps/jobs. */
+  function renderProgressText(): string {
+    const limits = sessionLimits();
+    const left = Math.max(0, limits.maxTokens - counter.state.tokens);
+    const running = [...activeSteps.values()].filter((s) => s.status === "running");
+    const parts: string[] = [];
+    if (running.length > 0) {
+      parts.push(`${running.length} agent(s) running`);
+      for (const step of running) {
+        const forMs = Math.floor((Date.now() - step.startedAt) / 1000);
+        parts.push(`${step.label} (${step.agent}): ${forMs}s`);
+      }
+    } else {
+      parts.push("no agents running");
+    }
+    parts.push(`session ${counter.state.tokens}/${limits.maxTokens} tokens (${left} left)`);
+    if (activeJobs.size > 0) parts.push(`${activeJobs.size} background job(s)`);
+    return `brief progress — ${parts.join("; ")}`;
+  }
+
+  pi.registerCommand("brief-progress", {
+    description: "Show active brief jobs and steps with their token spend",
+    handler: async (_args, ctx) => {
+      const limits = sessionLimits();
+      const left = Math.max(0, limits.maxTokens - counter.state.tokens);
+      const lines: string[] = [];
+      lines.push(`brief progress — session ${counter.state.tokens}/${limits.maxTokens} tokens (${left} left)`);
+
+      const runningSteps = [...activeSteps.values()].filter((s) => s.status === "running");
+      if (runningSteps.length > 0) {
+        lines.push(`  ${runningSteps.length} agent(s) running:`);
+        for (const step of runningSteps) {
+          const forMs = Math.floor((Date.now() - step.startedAt) / 1000);
+          const ctx = step.contextPercent === undefined ? "" : `, ctx=${Math.round(step.contextPercent)}%`;
+          lines.push(`    ${step.label} (${step.agent}) — ${forMs} s${step.tokens === undefined ? "" : `, ${step.tokens} tokens`}${ctx}`);
+        }
+      } else {
+        lines.push("  no agents running");
+      }
+
+      if (activeJobs.size > 0) {
+        lines.push(`  ${activeJobs.size} background job(s) running:`);
+        for (const [jobId, job] of activeJobs) {
+          const forMs = Math.floor((Date.now() - job.startedAt) / 1000);
+          lines.push(`    ${jobId} (${job.label ?? "(unnamed)"}) — ${forMs} s`);
+        }
+      }
+
+      ctx.ui.notify(lines.join("\n"), "info");
+    },
+  });
+
   pi.registerTool({
     name: "brief",
     label: "Brief",
@@ -299,6 +390,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
                   description: "Skills for this step only; unioned with agent and call-level skills.",
                 }),
               ),
+              maxTokens: Type.Optional(
+                Type.Number({ description: "Per-child token ceiling; overrides the call-level ceiling." }),
+              ),
+              maxCostUsd: Type.Optional(
+                Type.Number({ description: "Per-child USD ceiling; overrides the call-level ceiling." }),
+              ),
             },
             { required: ["task"] },
           ),
@@ -316,6 +413,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
                 Type.Array(Type.String(), {
                   description: "Skills for this step only; unioned with agent and call-level skills.",
                 }),
+              ),
+              maxTokens: Type.Optional(
+                Type.Number({ description: "Per-child token ceiling; overrides the call-level ceiling." }),
+              ),
+              maxCostUsd: Type.Optional(
+                Type.Number({ description: "Per-child USD ceiling; overrides the call-level ceiling." }),
               ),
             },
             { required: ["task"] },
@@ -416,10 +519,18 @@ export default function briefExtension(pi: ExtensionAPI): void {
         jobs.set(jobId, { status: "running", steps: jobSteps, controller });
         appendJob(pi, { jobId, status: "running", at: Date.now() });
 
+        // Mark all pending steps as running before execution starts.
+        const pendingSteps = plan.mode === "single" ? [plan.steps[0]!] : plan.steps;
+        for (const step of pendingSteps) {
+          onStepStart(step.label, step.agent);
+        }
+        activeJobs.set(jobId, { label: plan.steps[0]?.label, startedAt: Date.now(), status: "running" });
+
         const bgDeps = makeDeps((outcome) => {
           jobSteps.push(outcome);
           const job = jobs.get(jobId);
           if (job) job.steps = jobSteps;
+          onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
         }, controller.signal);
 
         void (async () => {
@@ -427,6 +538,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
             const result = await executePlan(plan, bgDeps);
             if (result.refused !== undefined) {
               if (!settleJob(jobId, { status: "failed", error: result.refused, steps: jobSteps })) return;
+              activeJobs.delete(jobId);
               appendJob(pi, { jobId, status: "failed", error: result.refused, at: Date.now() });
               return;
             }
@@ -453,6 +565,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
               plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
             const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
             if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps })) return;
+            activeJobs.delete(jobId);
             appendJob(pi, {
               jobId,
               status: "completed",
@@ -464,6 +577,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
             });
           } catch (error) {
             if (!settleJob(jobId, { status: "failed", error: String(error), steps: jobSteps })) return;
+            activeJobs.delete(jobId);
             appendJob(pi, { jobId, status: "failed", error: String(error), at: Date.now() });
           }
         })();
@@ -476,9 +590,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
       }
 
       const completed: BriefOutcome[] = [];
+      // Mark all pending steps as running before execution starts.
+      const pendingSteps = plan.mode === "single" ? [plan.steps[0]!] : plan.steps;
+      for (const step of pendingSteps) {
+        onStepStart(step.label, step.agent);
+      }
       const deps = makeDeps((outcome) => {
         if (onUpdate === undefined) return;
         completed.push(outcome);
+        onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
         const blocks = completed.map((entry) => formatResult(entry).content);
         const latest = completed[completed.length - 1]!;
         const formatted = formatResult(latest);
@@ -493,7 +613,28 @@ export default function briefExtension(pi: ExtensionAPI): void {
         }
       }, signal);
 
-      const result = await executePlan(plan, deps);
+      // Live progress ticker: updates the host while steps run, so the user sees what is
+      // happening without calling /brief-progress (Q79).
+      let progressTicker: ReturnType<typeof setInterval> | undefined;
+      if (onUpdate !== undefined) {
+        progressTicker = setInterval(() => {
+          try {
+            onUpdate({
+              content: [{ type: "text", text: renderProgressText() }],
+              details: {},
+            });
+          } catch {
+            // Progress is observability; a rendering failure must not block execution.
+          }
+        }, PROGRESS_TICK_MS);
+      }
+
+      let result: ExecutionResult;
+      try {
+        result = await executePlan(plan, deps);
+      } finally {
+        if (progressTicker !== undefined) clearInterval(progressTicker);
+      }
 
       if (result.refused !== undefined) {
         return {
@@ -520,6 +661,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
         });
       }
       appendBudget(pi, counter.state);
+
+      // Mark any steps still running as done (refusal or early return).
+      for (const step of plan.steps) {
+        const existing = activeSteps.get(step.label);
+        if (existing?.status === "running") {
+          const outcome = result.outcomes.find((o) => o.label === step.label);
+          onStepEnd(step.label, outcome?.tokens, outcome?.contextPercent);
+        }
+      }
 
       const lastStructured = structured[structured.length - 1]!;
       const lastOutcome = result.outcomes[result.outcomes.length - 1]!;
@@ -591,6 +741,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
         job.controller?.abort();
         job.status = "cancelled";
         delete job.controller;
+        activeJobs.delete(jobId);
         appendJob(pi, { jobId, status: "cancelled", at: Date.now() });
         return {
           content: [

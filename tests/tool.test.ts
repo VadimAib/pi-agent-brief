@@ -289,6 +289,65 @@ describe("executePlan", () => {
   });
 });
 
+describe("executePlan: per-step budget (Q78)", () => {
+  it("uses a step's own maxTokens instead of the plan-level ceiling", async () => {
+    const { deps, requests } = harness([agent("worker")]);
+    await executePlan(
+      {
+        mode: "tasks",
+        steps: [
+          { agent: "worker", task: "a", label: "a", maxTokens: 30_000 },
+          { agent: "worker", task: "b", label: "b" },
+        ],
+      },
+      deps,
+    );
+    expect(requests[0]?.callLimits.maxTokens).toBe(30_000);
+    expect(requests[1]?.callLimits.maxTokens).toBe(150_000);
+  });
+
+  it("uses a step's own maxCostUsd instead of the plan-level ceiling", async () => {
+    const { deps, requests } = harness([agent("worker")]);
+    await executePlan(
+      {
+        mode: "tasks",
+        steps: [
+          { agent: "worker", task: "a", label: "a", maxCostUsd: 0.25 },
+          { agent: "worker", task: "b", label: "b", maxCostUsd: 0.5 },
+        ],
+      },
+      deps,
+    );
+    expect(requests[0]?.callLimits.maxCostUsd).toBe(0.25);
+    expect(requests[1]?.callLimits.maxCostUsd).toBe(0.5);
+  });
+
+  it("rejects a non-positive per-step maxTokens", () => {
+    const planned = planBrief({ tasks: [{ task: "a", maxTokens: 0 }] });
+    expect("error" in planned && planned.error).toBe('tasks[0].maxTokens must be a positive integer');
+  });
+
+  it("rejects a negative per-step maxCostUsd", () => {
+    const planned = planBrief({ tasks: [{ task: "a", maxCostUsd: -1 }] });
+    expect("error" in planned && planned.error).toBe('tasks[0].maxCostUsd must be a non-negative number');
+  });
+
+  it("reserves only the child fixed cost per step, so siblings are not blocked", async () => {
+    // Q78: 4 steps each with a 150k ceiling can all start because only 2 500 is
+    // reserved per step, not the full 150k.
+    const h = harness([agent("worker")], [outcome("a"), outcome("b"), outcome("c"), outcome("d")]);
+    h.counter.state = { tokens: 100_000, cost: 0, costBasis: "billed", turns: 1, overSinceTurn: undefined };
+    const planned = planBrief({
+      tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "worker", task: `t${i}`, label: `t${i}` })),
+    });
+    if ("error" in planned) throw new Error(planned.error);
+
+    const result = await executePlan(planned.plan, h.deps);
+    expect(result.refused).toBeUndefined();
+    expect(h.requests).toHaveLength(4);
+  });
+});
+
 describe("isWriterAgent", () => {
   it("is true when tools is undefined (no restriction)", () => {
     expect(isWriterAgent(agent("worker"))).toBe(true);

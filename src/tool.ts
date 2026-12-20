@@ -64,6 +64,10 @@ export interface BriefStep {
   writes?: boolean;
   /** Skills for this step only; unioned with agent and call-level skills (Q67). */
   skills?: string[];
+  /** Per-child isolated ceiling: this child cannot spend more than its own limit,
+   *  and reserving it does not block siblings from starting (Q78). */
+  maxTokens?: number;
+  maxCostUsd?: number;
 }
 
 /** True when this step must wait for other writers: an explicit `writes` wins over the agent (Q62). */
@@ -148,6 +152,24 @@ function parseStep(
     skills = parsed;
   }
 
+  const stepMaxTokensRaw = entry.maxTokens;
+  let stepMaxTokens: number | undefined;
+  if (stepMaxTokensRaw !== undefined) {
+    stepMaxTokens = positiveInt(stepMaxTokensRaw);
+    if (stepMaxTokens === undefined) {
+      return { error: `${where}.maxTokens must be a positive integer` };
+    }
+  }
+
+  const stepMaxCostUsdRaw = entry.maxCostUsd;
+  let stepMaxCostUsd: number | undefined;
+  if (stepMaxCostUsdRaw !== undefined) {
+    stepMaxCostUsd = nonNegative(stepMaxCostUsdRaw);
+    if (stepMaxCostUsd === undefined) {
+      return { error: `${where}.maxCostUsd must be a non-negative number` };
+    }
+  }
+
   return {
     step: {
       agent,
@@ -155,6 +177,8 @@ function parseStep(
       label,
       ...(writesRaw === undefined ? {} : { writes: writesRaw }),
       ...(skills === undefined ? {} : { skills }),
+      ...(stepMaxTokens === undefined ? {} : { maxTokens: stepMaxTokens }),
+      ...(stepMaxCostUsd === undefined ? {} : { maxCostUsd: stepMaxCostUsd }),
     },
   };
 }
@@ -412,11 +436,19 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       };
     }
 
-    const callLimits = resolveBudget(
-      DEFAULT_CALL_BUDGET,
-      { maxTokens: agent.maxTokens, maxCostUsd: agent.maxCostUsd },
-      { maxTokens: plan.maxTokens, maxCostUsd: plan.maxCostUsd },
-    );
+    // Per-child isolated ceiling: a step can set its own maxTokens/maxCostUsd, which
+    // overrides the plan-level and agent-level values for this child only (Q78).
+    const callLimits = step.maxTokens !== undefined || step.maxCostUsd !== undefined
+      ? resolveBudget(
+        { maxTokens: step.maxTokens ?? 0, ...(step.maxCostUsd === undefined ? {} : { maxCostUsd: step.maxCostUsd }) },
+        { maxTokens: agent.maxTokens, maxCostUsd: agent.maxCostUsd },
+        { maxTokens: plan.maxTokens, maxCostUsd: plan.maxCostUsd },
+      )
+      : resolveBudget(
+        DEFAULT_CALL_BUDGET,
+        { maxTokens: agent.maxTokens, maxCostUsd: agent.maxCostUsd },
+        { maxTokens: plan.maxTokens, maxCostUsd: plan.maxCostUsd },
+      );
 
     // The ceiling is checked against spent + reserved, never spent alone (Q70).
     const reserved = deps.counter.reserved ?? 0;
@@ -430,8 +462,9 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       };
     }
 
-    // Reserve the worst case, clamped to what is left. The clamp is the step's effective
-    // per-call ceiling, so the envelope shows it instead of hiding it (Q70).
+    // The child's own enforcement ceiling: its limit clamped to what the session has left.
+    // The *reservation* is only the child fixed cost (Q78) — siblings are not blocked from
+    // starting by one child's full ceiling.
     const effectiveMaxTokens = Math.min(callLimits.maxTokens, remaining);
     const effectiveCallLimits: BudgetScope = { ...callLimits, maxTokens: effectiveMaxTokens };
 
@@ -466,7 +499,7 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
     // `next` is captured locally: after the `await` below, other steps may have already
     // advanced the module-level `writerLock`, so re-reading it would make every step
     // await the newest chain and get the last step's outcome.
-    const run = await withReservation(deps.counter, effectiveMaxTokens, async () => {
+    const run = await withReservation(deps.counter, CHILD_FIXED_COST_TOKENS, async () => {
       if (isWriterStep(step, agent)) {
         const previous = writerLock;
         const next = previous.then(runChildStep);

@@ -2,6 +2,16 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.6.0] — 2026-12-20
+
+### Added
+- **Per-child budget isolation (Q78).** A `tasks[]`/`chain[]` step may carry its own `maxTokens`/`maxCostUsd`, giving each child its own isolated ceiling. The session budget now reserves only the child fixed cost (2 500 tokens) per concurrent step instead of the full per-call ceiling, so 4 children can start simultaneously with only 10 000 reserved. Each child is independently capped at its own ceiling by `runChild`.
+- **Per-agent result separation.** Each step's envelope is returned separately in `steps[]` on `structuredContent`, so the model can see which agent produced what.
+- **`/brief-progress` command.** Shows active background jobs and `tasks[]` steps with their token spend and elapsed time, so the human can see how many agents are working and how much context they have consumed.
+
+### Changed
+- Session budget reservation: from reserving the full per-call ceiling per step to reserving only `CHILD_FIXED_COST_TOKENS`, enabling true parallel child execution without siblings blocking each other.
+
 ## [0.5.0] — 2026-12-20
 
 ### Fixed
@@ -165,5 +175,3 @@ Background mode, widget, `steer`, workflow engine, fan-out over a list, iterate-
 ### Notes
 - `.dev/`, `AGENTS.md` and the decision log are local-only and gitignored; the public tree ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md`, `CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md` and `LICENSE` only.
 - The three shipped agents are the baseline: `brief` works out of the box, and project or global agents shadow same-named shipped ones.
-
-*Last updated: 2026-12-19, version 0.2.0.*

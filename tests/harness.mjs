@@ -141,7 +141,7 @@ function skill(name, manual = false) {
 }
 
 /** Build dispatch deps. `clients` is a queue of fakes, one per step. */
-function deps({ agents = [agent("worker")], clients = [], counter = { state: emptyBudget() }, sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent, signal } = {}) {
+function deps({ agents = [agent("worker")], clients = [], counter = { state: emptyBudget() }, sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent, signal, runChildOverride } = {}) {
   let index = 0;
   return {
     cwd: "/project",
@@ -156,7 +156,7 @@ function deps({ agents = [agent("worker")], clients = [], counter = { state: emp
       index += 1;
       return next.client;
     },
-    runChild,
+    runChild: runChildOverride ?? runChild,
     now: () => 0,
   };
 }
@@ -555,6 +555,36 @@ scenario("resume a tasks[] step (Q74)", async () => {
   equal(result.outcomes.map((entry) => entry.label), ["b", "c"], "step 0 skipped, 1 and 2 ran");
   equal(first.state.switches, ["/sessions/step-1.jsonl"], "step 1 reopened its session");
   equal(second.state.switches, [], "step 2 started fresh");
+});
+
+scenario("per-child budget isolation (Q78)", async () => {
+  // Each step reserves only CHILD_FIXED_COST_TOKENS (2 500) from the session budget,
+  // so 4 concurrent steps can all start with only 10 000 reserved. Each child is
+  // independently capped at its own callLimits.maxTokens by runChild.
+  const counter = { state: emptyBudget(), reserved: 0 };
+  const starts = [];
+  const h = deps({
+    agents: [agent("worker")],
+    sessionLimits: { maxTokens: 200_000 },
+    counter,
+    runChildOverride: async (request) => {
+      starts.push(request.callLimits.maxTokens);
+      counter.state.tokens += 150_000;
+      return { status: "ok", text: "done", tokens: 150_000, cost: 0, contextPercent: 5, sessionFile: "/s.jsonl", stderr: "" };
+    },
+  });
+  const planned = planBrief({
+    tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "worker", task: `t${i}`, label: `t${i}` })),
+  });
+  assert("plan" in planned, "planBrief rejected a valid tasks call");
+
+  const result = await executePlan(planned.plan, h);
+  assert(result.refused === undefined, "no step should be refused: reservation is only 2 500 each");
+  equal(starts.length, 4, "all 4 children start");
+  for (const maxTokens of starts) {
+    equal(maxTokens, 150_000, "each child gets its own 150k ceiling");
+  }
+  assert(counter.state.tokens > 0, "session counter recorded spend from children");
 });
 
 // ---------------------------------------------------------------- runner

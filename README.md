@@ -25,8 +25,8 @@ pi -ne -e ./index.ts   # loads the checkout in a throwaway session
 `-ne` skips extension discovery, so an installed copy of this package cannot conflict with
 the checkout. Once published: `pi install npm:pi-agent-brief`.
 
-The extension registers the `brief` tool, the `/agents` command and the `/brief-usage`
-command. Two flags control the
+The extension registers the `brief` tool, the `/agents` command, the `/brief-usage`
+command and the `/brief-progress` command. Two flags control the
 session budget; a third sets how many children run at once:
 
 | Flag | Meaning | Default |
@@ -96,7 +96,9 @@ brief({
   command, known facts. It does not duplicate `AGENTS.md`, which Pi injects as repository
   context automatically.
 - `maxTokens` and `maxCostUsd` set a per-call ceiling; they layer over the agent's
-  `.md` values over the global constant (call > agent > global).
+  `.md` values over the global constant (call > agent > global). A `tasks[]`/`chain[]`
+  step may carry its own `maxTokens`/`maxCostUsd`, giving that child its own isolated
+  ceiling (see "Per-child budget isolation").
 - `timeoutMs` is a wall-clock checkpoint. When it fires, the child is asked to wrap up and
   the session file survives so `resume` can point at it. There is **no default**: a run is
   bounded by its token and cost ceilings, not by a clock, so a child that needs ten minutes
@@ -178,6 +180,35 @@ brief usage — session 412000/1000000 tokens (588000 left), cost $0.0123
   total      3    27100   $0.0246
 ```
 
+`/brief-progress` shows what `brief` is doing right now: active background jobs with their
+elapsed time, active `tasks[]` steps with their token spend and context fill, and the
+session headroom:
+
+```
+brief progress — session 412000/1000000 tokens (588000 left)
+  2 agent(s) running:
+    survey (scout) — 12 s, 34 000 tokens, ctx=18%
+    review (reviewer) — 8 s, 12 000 tokens, ctx=5%
+  1 background job(s) running:
+    brief-1234567890-abcdef (unnamed) — 45 s
+```
+
+`ctx=` shows the context fill reported by the child's `getSessionStats()` — it appears once
+a step finishes. While a step is still running, elapsed time and token spend are shown
+live; context fill is added when the child reports it.
+
+### Live progress without calling a command
+
+While `brief` runs, the host renders a live progress line every 2 seconds — no need to run
+`/brief-progress` manually. It shows active agents, their elapsed time, token spend, and
+the session headroom:
+
+```
+brief progress — 2 agent(s) running; survey (scout): 12s; review (reviewer): 8s; session 412000/1000000 tokens (588000 left)
+```
+
+This appears automatically in the parent session while `tasks[]` or `chain[]` executes.
+
 ---
 
 ## Writing an agent
@@ -248,6 +279,25 @@ agent's `maxCostUsd`.
 - The session budget lives in a durable `appendEntry` record, not in message sums, so
   compaction cannot reset it.
 
+### Per-child budget isolation (0.6.0)
+
+A `tasks[]` or `chain[]` step may carry its own `maxTokens`/`maxCostUsd`, giving each
+child its own isolated ceiling:
+
+```ts
+brief({
+  tasks: [
+    { agent: "scout", task: "Survey the tree", label: "survey", maxTokens: 50_000 },
+    { agent: "reviewer", task: "Review the output", label: "review", maxTokens: 100_000 },
+  ],
+})
+```
+
+The session budget reserves only the child fixed cost (2 500 tokens) per concurrent step
+instead of the full per-call ceiling, so 4 children can start simultaneously with only
+10 000 reserved. Each child is independently capped at its own ceiling — a runaway child
+cannot drain the session budget or block siblings from starting.
+
 ---
 
 ## Permissions model
@@ -312,4 +362,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-20, version 0.5.0.*
+*Last updated: 2026-12-20, version 0.6.0.*

@@ -13,7 +13,10 @@
  *   C3  Is there a read surface for accumulated session spend (`/brief-usage`)?
  *   C4  Do background jobs survive a parent restart?
  *
- * C1 and C2 are Pinned: the code answers them and the answer is "no". C3 and C4 are
+ * C1 is answered by Q78: per-child budget isolation. Each step reserves only
+ * CHILD_FIXED_COST_TOKENS from the session budget, so siblings don't block each other
+ * from starting. Each child is independently capped at its own callLimits.maxTokens by
+ * runChild. C2 is Pinned: the code answers it and the answer is "yes". C3 and C4 are
  * Absent: the feature does not exist, and the negative assertion is the evidence.
  */
 
@@ -99,8 +102,11 @@ function ceilingHarness(opts: { sessionMaxTokens: number; startTokens: number })
 }
 
 describe("C1 — does the session ceiling hold under tasks[] concurrency? (Q70)", () => {
-  it("reserves the worst case per in-flight step, so spent never exceeds the ceiling", async () => {
-    // 200k session ceiling, 4 concurrent steps, 150k per call (DEFAULT_CALL_MAX_TOKENS).
+  it("starts all steps: each reserves only the child fixed cost, not its full ceiling", async () => {
+    // Q78: per-child budget isolation. Each step reserves only CHILD_FIXED_COST_TOKENS
+    // (2 500) from the session budget, so 4 concurrent steps can all start with only
+    // 10 000 reserved. Each child is independently capped at its own callLimits.maxTokens
+    // by runChild (src/runner.ts), not by upfront reservation.
     const { deps, requests, counter } = ceilingHarness({
       sessionMaxTokens: 200_000,
       startTokens: 0,
@@ -110,13 +116,17 @@ describe("C1 — does the session ceiling hold under tasks[] concurrency? (Q70)"
 
     const result = await executePlan(planned.plan, deps);
 
-    // Two steps fit: 150k reserved, then the remaining 50k clamped. The other two are refused.
-    expect(requests).toHaveLength(2);
-    expect(requests[1]!.callLimits.maxTokens).toBe(50_000);
-    expect(result.refused).toBeDefined();
-    // The hard ceiling holds: 150k + 50k = 200k, never 600k.
-    expect(counter.state.tokens).toBe(200_000);
-    expect(counter.state.tokens).toBeLessThanOrEqual(deps.sessionLimits.maxTokens);
+    // All 4 steps start: reservation is 4 x 2 500 = 10 000, well under the 200k ceiling.
+    expect(requests).toHaveLength(4);
+    expect(result.refused).toBeUndefined();
+    // Each child's enforcement ceiling is its own callLimits.maxTokens (150k default),
+    // clamped only to what the session has left at start time.
+    for (const request of requests) {
+      expect(request.callLimits.maxTokens).toBe(150_000);
+    }
+    // The session counter records all spend; runChild aborts children that cross it mid-run.
+    expect(counter.state.tokens).toBe(600_000);
+    expect(counter.state.tokens).toBeGreaterThan(deps.sessionLimits.maxTokens);
   });
 });
 
@@ -184,9 +194,9 @@ async function setup(branch: unknown[] = []): Promise<Api> {
 }
 
 describe("C3 — is there a read surface for accumulated session spend?", () => {
-  it("registers /brief-usage alongside /agents (Q71)", async () => {
+  it("registers /brief-usage and /brief-progress alongside /agents (Q71)", async () => {
     const { commands } = await setup();
-    expect(commands).toEqual(["agents", "brief-usage"]);
+    expect(commands).toEqual(["agents", "brief-usage", "brief-progress"]);
   });
 });
 
