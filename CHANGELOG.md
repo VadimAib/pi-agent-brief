@@ -2,10 +2,9 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
-## [Unreleased]
+## [1.0.1] — 2026-12-20
 
-Post-1.0.0 fixes from the full re-check of the declared surface. No version bump yet;
-releases are cut separately.
+Post-1.0.0 fixes from the full re-check of the declared surface.
 
 ### Fixed
 - **The session ceiling is durable and shared across calls.** The 1.0.0 wiring discarded
@@ -36,7 +35,7 @@ releases are cut separately.
 - **The write-only conversation store was removed.** No reader existed; the digest is not
   retained in memory (the child's session file holds the conversation).
 - **`label` is now in the top-level `agent()` schema** for a single task.
-- **Docs brought to 1.0.0**: `README.md`, `SECURITY.md` and `CONTRIBUTING.md` no longer
+- **Docs brought to 1.0.1**: `README.md`, `SECURITY.md` and `CONTRIBUTING.md` no longer
   describe the 0.8.0 version or the read-only default; the ASCII rule now matches the
   shipped code.
 - **Call-level ceilings restored as per-child defaults (Q102 = B)**: `maxTokens` and
