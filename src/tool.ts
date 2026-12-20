@@ -18,6 +18,7 @@ import {
   CHILD_FIXED_COST_TOKENS,
   DEFAULT_CALL_BUDGET,
   MAX_TOKENS_FLAG,
+  UNLIMITED,
   checkSessionBudget,
   resolveBudget,
   type BudgetScope,
@@ -334,6 +335,13 @@ export interface DispatchDeps {
   signal?: AbortSignal;
   /** Called as each step finishes, in completion order, so the caller can stream progress (Q63). */
   onStep?(outcome: BriefOutcome, index: number, total: number): void;
+  /**
+   * Called right before a child starts, with the client that will drive it, so a live view
+   * can read and steer it (Q82). The client is live until `onClientEnd` fires.
+   */
+  onClient?(label: string, agent: AgentConfig, client: ChildClient): void;
+  /** Called after the child has stopped, so the live view can mark it done (Q82). */
+  onClientEnd?(label: string): void;
   /** Injected so the record timestamp is not read from a clock inside a pure module. */
   now(): number;
 }
@@ -348,7 +356,7 @@ function toOutcome(
   step: BriefStep,
   run: RunOutcome,
   maxTokens: number,
-  sessionRemaining: number,
+  sessionRemaining: number | undefined,
 ): BriefOutcome {
   return {
     label: step.label,
@@ -359,6 +367,8 @@ function toOutcome(
     contextPercent: run.contextPercent,
     sessionFile: run.sessionFile,
     sessionRemaining,
+    ...(run.budgetReason === undefined ? {} : { budgetReason: run.budgetReason }),
+    ...(run.usage === undefined ? {} : { usage: run.usage }),
     text: run.text,
   };
 }
@@ -436,19 +446,17 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       };
     }
 
-    // Per-child isolated ceiling: a step can set its own maxTokens/maxCostUsd, which
-    // overrides the plan-level and agent-level values for this child only (Q78).
-    const callLimits = step.maxTokens !== undefined || step.maxCostUsd !== undefined
-      ? resolveBudget(
-        { maxTokens: step.maxTokens ?? 0, ...(step.maxCostUsd === undefined ? {} : { maxCostUsd: step.maxCostUsd }) },
-        { maxTokens: agent.maxTokens, maxCostUsd: agent.maxCostUsd },
-        { maxTokens: plan.maxTokens, maxCostUsd: plan.maxCostUsd },
-      )
-      : resolveBudget(
-        DEFAULT_CALL_BUDGET,
-        { maxTokens: agent.maxTokens, maxCostUsd: agent.maxCostUsd },
-        { maxTokens: plan.maxTokens, maxCostUsd: plan.maxCostUsd },
-      );
+    // Precedence: step > call > agent > global (Q78). The step's own ceiling is the most
+    // specific, so it is the `call` layer; passing it as `global` let a plan-level ceiling
+    // override it, and a step with only `maxCostUsd` got a 0-token ceiling.
+    const callLimits = resolveBudget(
+      DEFAULT_CALL_BUDGET,
+      { maxTokens: agent.maxTokens, maxCostUsd: agent.maxCostUsd },
+      {
+        maxTokens: step.maxTokens ?? plan.maxTokens,
+        maxCostUsd: step.maxCostUsd ?? plan.maxCostUsd,
+      },
+    );
 
     // The ceiling is checked against spent + reserved, never spent alone (Q70).
     const reserved = deps.counter.reserved ?? 0;
@@ -473,25 +481,33 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       // before it are skipped by the caller; steps after it start fresh.
       const resumePath =
         plan.resume !== undefined && index === (plan.resumedStepIndex ?? 0) ? plan.resume : undefined;
-      return deps.runChild({
-        agent,
-        task,
-        cwd: deps.cwd,
-        callLimits: effectiveCallLimits,
-        sessionLimits: deps.sessionLimits,
-        counter: deps.counter,
-        ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
-        ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-        ...(resumePath === undefined ? {} : { resume: resumePath }),
-        ...(plan.context === undefined ? {} : { context: plan.context }),
-        client: deps.createClient(agent),
-        // Effective skills for this step: union of call-level and step-level (agent-level
-        // is unioned inside planSkills via deps.skillPointers) (Q67).
-        skillPointers: deps.skillPointers(
+      const client = deps.createClient(agent);
+      // Register before the spawn and unregister after the stop, so a live view never holds
+      // a client that `runChild` has already stopped (Q82).
+      deps.onClient?.(step.label, agent, client);
+      try {
+        return await deps.runChild({
           agent,
-          step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills),
-        ),
-      });
+          task,
+          cwd: deps.cwd,
+          callLimits: effectiveCallLimits,
+          sessionLimits: deps.sessionLimits,
+          counter: deps.counter,
+          ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
+          ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+          ...(resumePath === undefined ? {} : { resume: resumePath }),
+          ...(plan.context === undefined ? {} : { context: plan.context }),
+          client,
+          // Effective skills for this step: union of call-level and step-level (agent-level
+          // is unioned inside planSkills via deps.skillPointers) (Q67).
+          skillPointers: deps.skillPointers(
+            agent,
+            step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills),
+          ),
+        });
+      } finally {
+        deps.onClientEnd?.(step.label);
+      }
     };
 
     // Serialize writer steps in tasks[] to prevent two children with write/edit/bash
@@ -515,7 +531,11 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       step,
       run,
       effectiveMaxTokens,
-      deps.sessionLimits.maxTokens - deps.counter.state.tokens,
+      // No session ceiling means no headroom figure: `Infinity - tokens` would print
+      // `left=Infinity`, which is noise, not a number (Q84).
+      deps.sessionLimits.maxTokens === UNLIMITED
+        ? undefined
+        : deps.sessionLimits.maxTokens - deps.counter.state.tokens,
     );
   };
 

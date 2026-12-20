@@ -18,6 +18,7 @@ import {
   assistantUsage,
   buildArgs,
   composePrompt,
+  isCheckoutEntry,
   readRulesFile,
   looksLikePiEntry,
   resolveChildModel,
@@ -68,6 +69,7 @@ function messageEnd(input: number, output: number, cost?: number): unknown {
 
 interface FakeClient extends ChildClient {
   prompts: string[];
+  steers: string[];
   followUps: string[];
   abortCount: number;
   startCount: number;
@@ -81,6 +83,7 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
   const listeners: Array<(event: unknown) => void> = [];
   const client: FakeClient = {
     prompts: [],
+    steers: [],
     followUps: [],
     abortCount: 0,
     startCount: 0,
@@ -105,6 +108,9 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
       client.prompts.push(message);
       for (const event of events) for (const listener of listeners) listener(event);
     },
+    async steer(message) {
+      client.steers.push(message);
+    },
     async followUp(message) {
       client.followUps.push(message);
     },
@@ -122,6 +128,9 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     async getLastAssistantText() {
       if (client.startCount === 0) throw new Error("Client not started");
       return "the digest";
+    },
+    async getMessages() {
+      return [];
     },
     async switchSession(path) {
       client.switches.push(path);
@@ -418,6 +427,58 @@ describe("runChild", () => {
     expect(counter.state.tokens).toBe(5400);
   });
 
+  it("returns the child's summed usage, so the parent can record it (Q85)", async () => {
+    const client = fakeClient([messageEnd(100, 50, 0.01), messageEnd(200, 50, 0.02)]);
+    const result = await runChild(request(client));
+    expect(result.usage?.input).toBe(300);
+    expect(result.usage?.output).toBe(100);
+    expect(result.usage?.totalTokens).toBe(400);
+    expect(result.usage?.cost.total).toBeCloseTo(0.03);
+    expect(result.usage?.cost.totalFromProvider).toBe(true);
+  });
+
+  it("omits usage when the child reported no message_end", async () => {
+    const client = fakeClient([]);
+    const result = await runChild(request(client));
+    expect(result.usage).toBeUndefined();
+  });
+
+  it("counts the compaction call's usage, so the spend does not reset (Q86)", async () => {
+    const compaction = {
+      type: "compaction_end",
+      aborted: false,
+      result: {
+        summary: "s",
+        firstKeptEntryId: "x",
+        tokensBefore: 1_000,
+        estimatedTokensAfter: 100,
+        usage: {
+          input: 500,
+          output: 50,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 550,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01, totalFromProvider: true },
+        },
+      },
+    };
+    const client = fakeClient([messageEnd(100, 50, 0.01), compaction, messageEnd(100, 50, 0.01)]);
+    const result = await runChild(request(client));
+    // 150 before + 550 compaction + 150 after: the counter keeps accumulating.
+    expect(result.tokens).toBe(850);
+    expect(result.usage?.totalTokens).toBe(850);
+    expect(result.usage?.cost.total).toBeCloseTo(0.03);
+  });
+
+  it("ignores an aborted compaction, which has no usage", async () => {
+    const client = fakeClient([
+      messageEnd(100, 50, 0.01),
+      { type: "compaction_end", aborted: true, result: undefined },
+    ]);
+    const result = await runChild(request(client));
+    expect(result.tokens).toBe(150);
+  });
+
   it("starts and stops the client exactly once", async () => {
     const client = fakeClient([]);
     await runChild(request(client));
@@ -568,5 +629,35 @@ describe("buildArgs: the extensions field is enforced (Q45)", () => {
     expect(args).toContain("-ne");
     expect(args).toContain("--extension");
     expect(args).toContain("/pkg/index.ts");
+  });
+
+  it("passes -ne for a checkout entry even when the agent inherits extensions (Q88)", () => {
+    const args = buildArgs(agent({ extensions: true }), "/work/pi-agent-brief/index.ts", undefined, true);
+    expect(args).toContain("-ne");
+    expect(args).toContain("--extension");
+  });
+});
+
+describe("isCheckoutEntry (Q88)", () => {
+  it("treats a path under the agent dir as discovered", () => {
+    expect(
+      isCheckoutEntry(
+        "/home/u/.pi/agent/npm/node_modules/pi-agent-brief/index.ts",
+        "/home/u/.pi/agent",
+        "/project",
+      ),
+    ).toBe(false);
+  });
+
+  it("treats a path under .pi/extensions as discovered", () => {
+    expect(
+      isCheckoutEntry("/project/.pi/extensions/pi-agent-brief/index.ts", "/home/u/.pi/agent", "/project"),
+    ).toBe(false);
+  });
+
+  it("treats a checkout path as not discovered", () => {
+    expect(isCheckoutEntry("/work/pi-agent-brief/index.ts", "/home/u/.pi/agent", "/work/pi-agent-brief")).toBe(
+      true,
+    );
   });
 });

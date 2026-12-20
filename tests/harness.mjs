@@ -374,6 +374,33 @@ scenario("budget exhaustion", async () => {
   assert(counter.state.tokens > 3000, "the session counter recorded the overshoot");
 });
 
+scenario("unlimited by default (Q84)", async () => {
+  // No ceiling anywhere: the child runs to completion and the outcome carries Infinity,
+  // which the formatter turns into `tokens=N` and `maxTokens: null`.
+  const { client, state } = fakeClient({
+    events: [messageEnd(10_000_000, 10_000_000), messageEnd(10_000_000, 10_000_000)],
+    text: "a huge digest",
+  });
+  const planned = planBrief({ task: "review the whole project" });
+  assert("plan" in planned, "planBrief rejected a valid call");
+
+  const counter = { state: emptyBudget(), reserved: 0 };
+  const result = await executePlan(
+    planned.plan,
+    deps({
+      clients: [{ client, state }],
+      counter,
+      sessionLimits: { maxTokens: Number.POSITIVE_INFINITY },
+    }),
+  );
+  equal(result.outcomes[0].status, "ok", "status");
+  equal(result.outcomes[0].maxTokens, Number.POSITIVE_INFINITY, "no ceiling");
+  equal(result.outcomes[0].sessionRemaining, undefined, "no headroom figure without a session ceiling");
+  equal(state.followUps.length, 0, "no wrap-up");
+  equal(state.aborts, 0, "no abort");
+  equal(result.outcomes[0].budgetReason, undefined, "no budget reason");
+});
+
 scenario("session restore", async () => {
   // A restored over-budget session must refuse to start, not silently reset to zero.
   const spent = { tokens: 2_000_000, cost: 0, costBasis: "billed", turns: 5, overSinceTurn: 1 };
@@ -520,6 +547,31 @@ scenario("progress callback (Q63)", async () => {
   equal(seen.map((entry) => entry.total), [2, 2], "total is the step count");
 });
 
+scenario("live view registration (Q82)", async () => {
+  // The live view needs the client that drives the child, registered before the spawn and
+  // released after the stop, so it never holds a client `runChild` has already stopped.
+  const { client, state } = fakeClient({ text: "one" });
+  const events = [];
+  const planned = planBrief({ agent: "worker", task: "watch me" });
+  assert("plan" in planned, "planBrief rejected a valid single call");
+
+  const base = deps({ clients: [{ client, state }] });
+  const result = await executePlan(planned.plan, {
+    ...base,
+    onClient: (label, agent, registered) => {
+      events.push(`start:${label}:${agent.name}:${registered === client}`);
+    },
+    onClientEnd: (label) => events.push(`end:${label}:stops=${state.stops}`),
+  });
+
+  equal(result.outcomes[0].status, "ok", "status");
+  equal(
+    events,
+    ["start:worker:worker:true", "end:worker:stops=1"],
+    "onClient/onClientEnd order, client identity, and the stop before the end",
+  );
+});
+
 scenario("resume a saved session (Q65)", async () => {
   // A resume path reopens the saved session before the prompt.
   const { client, state } = fakeClient({ sessionFile: "/sessions/old.jsonl" });
@@ -574,6 +626,9 @@ scenario("per-child budget isolation (Q78)", async () => {
     },
   });
   const planned = planBrief({
+    // An explicit ceiling, so the scenario tests the isolation mechanism rather than the
+    // default (which is now unlimited, Q84).
+    maxTokens: 150_000,
     tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "worker", task: `t${i}`, label: `t${i}` })),
   });
   assert("plan" in planned, "planBrief rejected a valid tasks call");

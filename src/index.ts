@@ -23,9 +23,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { discoverAgents, type AgentConfig } from "./agents.ts";
 import {
-  DEFAULT_SESSION_BUDGET,
   MAX_COST_FLAG,
   MAX_TOKENS_FLAG,
+  UNLIMITED,
+  ceilingOrNull,
   emptyBudget,
   formatCost,
   type BudgetScope,
@@ -38,10 +39,12 @@ import {
   createClient,
   readRulesFile,
   runChild,
+  splitModel,
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
+import { createLiveRegistry, liveListEntries, liveListText, manageLiveChild } from "./live.ts";
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult } from "./tool.ts";
-import { agentsListing, buildCatalog, createConversationStore, renderCall, renderResult, usageReport, type BriefDetails } from "./ui.ts";
+import { agentsListing, buildCatalog, createConversationStore, renderCall, renderResult, renderStepEntry, stepPreview, usageReport, type BriefDetails, type StepEntry } from "./ui.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
@@ -66,6 +69,8 @@ type StructuredContent = NonNullable<AgentToolResult<BriefDetails>["structuredCo
 export default function briefExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
   const conversations = createConversationStore();
+  /** Live children a human can watch and steer (Q82). Bounded; see `createLiveRegistry`. */
+  const live = createLiveRegistry();
 
   let agents: AgentConfig[] = [];
   let sessionRules: PermissionRule[] = [];
@@ -88,6 +93,8 @@ export default function briefExtension(pi: ExtensionAPI): void {
     cost?: number;
     /** Present while the job runs: `brief-result({ cancel: true })` aborts through it (Q77). */
     controller?: AbortController;
+    /** The step labels this job owns, so a cancel clears only its widget rows (Q87). */
+    labels?: string[];
   }
   /** Cap on in-memory background jobs to prevent unbounded growth. */
   const MAX_JOBS = 1000;
@@ -109,13 +116,15 @@ export default function briefExtension(pi: ExtensionAPI): void {
   }
 
   const sessionLimits = (): BudgetScope => {
-    const maxTokens = numericFlag(pi, MAX_TOKENS_FLAG) ?? DEFAULT_SESSION_BUDGET.maxTokens;
+    // No ceiling by default (Q84): a run is bounded by what the caller sets, by the model's
+    // context window, and by the caller's abort.
+    const maxTokens = numericFlag(pi, MAX_TOKENS_FLAG) ?? UNLIMITED;
     const maxCostUsd = numericFlag(pi, MAX_COST_FLAG);
     return maxCostUsd === undefined ? { maxTokens } : { maxTokens, maxCostUsd };
   };
 
   pi.registerFlag(MAX_TOKENS_FLAG, {
-    description: "Per-session token ceiling for brief (default 1000000)",
+    description: "Per-session token ceiling for brief (default unlimited)",
     type: "string",
   });
   pi.registerFlag(MAX_COST_FLAG, {
@@ -135,6 +144,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
     agents = discoverAgents(ctx.cwd, getAgentDir()).agents;
+    // A new session has no live children: the old session's tool calls are gone, and a
+    // stale entry would list a client that `runChild` already stopped (Q82).
+    live.clear();
+    // The widget belongs to the previous session; clear it and its ticker (Q87).
+    uiContext = ctx;
+    clearStepWidget();
 
     // Child role: the parent left rules behind for us.
     const handoff = readRulesFile(process.env[RULES_ENV]);
@@ -253,6 +268,29 @@ export default function briefExtension(pi: ExtensionAPI): void {
     },
   });
 
+  // One display block per child (Q80). A custom entry renders in the transcript but never
+  // enters the LLM context, so the four children of a `tasks[]` call stop looking like one
+  // message without paying for the digest twice.
+  pi.registerEntryRenderer<StepEntry>("brief-step", renderStepEntry);
+
+  /** Turn a finished step into the display block's data. */
+  function stepEntry(outcome: BriefOutcome): StepEntry {
+    const { preview, previewTruncated } = stepPreview(outcome.text);
+    return {
+      label: outcome.label,
+      status: outcome.status,
+      tokens: outcome.tokens,
+      maxTokens: ceilingOrNull(outcome.maxTokens),
+      cost: outcome.cost,
+      contextPercent: outcome.contextPercent,
+      sessionFile: outcome.sessionFile,
+      sessionRemaining: outcome.sessionRemaining,
+      preview,
+      previewTruncated,
+      ...(outcome.budgetReason === undefined ? {} : { budgetReason: outcome.budgetReason }),
+    };
+  }
+
   // The read surface for the spend the extension already records (Q71). Reads the durable
   // branch, not memory, so it survives compaction and a restart.
   pi.registerCommand("brief-usage", {
@@ -289,6 +327,12 @@ export default function briefExtension(pi: ExtensionAPI): void {
   const activeSteps = new Map<string, ActiveStep>();
   const activeJobs = new Map<string, { label?: string; startedAt: number; status: "running" }>();
 
+  /** The widget key: one row per running or finished child (Q87). */
+  const STEP_WIDGET_KEY = "brief-steps";
+  /** The context the widget is drawn into; refreshed on `session_start` and `execute`. */
+  let uiContext: ExtensionContext | undefined;
+  let stepTicker: ReturnType<typeof setInterval> | undefined;
+
   function onStepStart(label: string, agent: string): void {
     activeSteps.set(label, { label, agent, status: "running", startedAt: Date.now() });
   }
@@ -308,13 +352,83 @@ export default function briefExtension(pi: ExtensionAPI): void {
     });
   }
 
+  /** Stop the widget ticker; safe to call when it is not running. */
+  function stopStepTicker(): void {
+    if (stepTicker !== undefined) {
+      clearInterval(stepTicker);
+      stepTicker = undefined;
+    }
+  }
+
+  /**
+   * Draw the live step list: one row per child, running first, so four children are four
+   * rows from the moment they start (Q87). The transcript blocks (Q80) are the result view;
+   * this is the launch view. It is a widget, not a message, so it costs no context tokens.
+   */
+  function renderStepWidget(): void {
+    const ctx = uiContext;
+    if (ctx === undefined || !ctx.hasUI) return;
+    const steps = [...activeSteps.values()];
+    if (steps.length === 0) {
+      try {
+        ctx.ui.setWidget(STEP_WIDGET_KEY, undefined);
+      } catch {
+        // The session is gone; the next session_start installs a fresh context.
+      }
+      return;
+    }
+    const limits = sessionLimits();
+    const session =
+      limits.maxTokens === UNLIMITED
+        ? `session ${counter.state.tokens} tokens`
+        : `session ${counter.state.tokens}/${limits.maxTokens} tokens`;
+    const rows = [`brief · ${session}`];
+    for (const step of steps.filter((entry) => entry.status === "running")) {
+      const seconds = Math.max(0, Math.floor((Date.now() - step.startedAt) / 1000));
+      rows.push(`▸ ${step.label} (${step.agent}) · ${seconds}s`);
+    }
+    for (const step of steps.filter((entry) => entry.status === "done")) {
+      const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
+      rows.push(`✓ ${step.label}${tokens}`);
+    }
+    try {
+      ctx.ui.setWidget(STEP_WIDGET_KEY, rows);
+    } catch {
+      // A redraw must never throw into a tool call.
+    }
+  }
+
+  /** Start the widget ticker while at least one step runs; it stops itself when none do. */
+  function startStepTicker(): void {
+    if (stepTicker !== undefined) return;
+    stepTicker = setInterval(() => {
+      renderStepWidget();
+      if (![...activeSteps.values()].some((step) => step.status === "running")) stopStepTicker();
+    }, PROGRESS_TICK_MS);
+    stepTicker.unref?.();
+  }
+
+  /**
+   * Remove the given steps (or all of them) and redraw. A background job clears only its
+   * own labels, so another job's rows survive (Q87).
+   */
+  function clearStepWidget(labels?: readonly string[]): void {
+    if (labels === undefined) activeSteps.clear();
+    else for (const label of labels) activeSteps.delete(label);
+    if (![...activeSteps.values()].some((step) => step.status === "running")) stopStepTicker();
+    renderStepWidget();
+  }
+
   /** How often the live progress ticker fires while steps run (ms). */
   const PROGRESS_TICK_MS = 2000;
 
   /** Render a one-line progress summary from the current active steps/jobs. */
   function renderProgressText(): string {
     const limits = sessionLimits();
-    const left = Math.max(0, limits.maxTokens - counter.state.tokens);
+    const left =
+      limits.maxTokens === UNLIMITED
+        ? "no ceiling"
+        : `${Math.max(0, limits.maxTokens - counter.state.tokens)} left`;
     const running = [...activeSteps.values()].filter((s) => s.status === "running");
     const parts: string[] = [];
     if (running.length > 0) {
@@ -326,7 +440,9 @@ export default function briefExtension(pi: ExtensionAPI): void {
     } else {
       parts.push("no agents running");
     }
-    parts.push(`session ${counter.state.tokens}/${limits.maxTokens} tokens (${left} left)`);
+    parts.push(
+      `session ${counter.state.tokens}${limits.maxTokens === UNLIMITED ? "" : `/${limits.maxTokens}`} tokens (${left})`,
+    );
     if (activeJobs.size > 0) parts.push(`${activeJobs.size} background job(s)`);
     return `brief progress — ${parts.join("; ")}`;
   }
@@ -335,9 +451,14 @@ export default function briefExtension(pi: ExtensionAPI): void {
     description: "Show active brief jobs and steps with their token spend",
     handler: async (_args, ctx) => {
       const limits = sessionLimits();
-      const left = Math.max(0, limits.maxTokens - counter.state.tokens);
+      const left =
+        limits.maxTokens === UNLIMITED
+          ? "no ceiling"
+          : `${Math.max(0, limits.maxTokens - counter.state.tokens)} left`;
       const lines: string[] = [];
-      lines.push(`brief progress — session ${counter.state.tokens}/${limits.maxTokens} tokens (${left} left)`);
+      lines.push(
+        `brief progress — session ${counter.state.tokens}${limits.maxTokens === UNLIMITED ? "" : `/${limits.maxTokens}`} tokens (${left})`,
+      );
 
       const runningSteps = [...activeSteps.values()].filter((s) => s.status === "running");
       if (runningSteps.length > 0) {
@@ -363,11 +484,95 @@ export default function briefExtension(pi: ExtensionAPI): void {
     },
   });
 
+  // The human's side of a run: watch a child, steer it, stop it, or pull its digest into
+  // the main session (Q82/Q83). A child is reachable while `runChild` is awaiting it.
+  pi.registerCommand("brief-live", {
+    description: "Watch and steer a running brief child",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        ctx.ui.notify("brief: /brief-live needs an interactive UI", "warning");
+        return;
+      }
+      const children = live.list();
+      if (children.length === 0) {
+        ctx.ui.notify(liveListText(children, Date.now()), "info");
+        return;
+      }
+
+      // Read the running children's stats before listing them, so the selector shows the
+      // tokens spent so far instead of the value from the last finished step (Q85).
+      await Promise.allSettled(
+        children
+          .filter((child) => child.status === "running")
+          .map(async (child) => {
+            try {
+              const stats = await child.client.getSessionStats();
+              child.tokens = stats.tokens?.total;
+              child.contextPercent = stats.contextUsage?.percent ?? undefined;
+              child.sessionFile = stats.sessionFile;
+            } catch {
+              // The child finished between the listing and the read; keep the last value.
+            }
+          }),
+      );
+
+      const entries = liveListEntries(children, Date.now());
+      const choice = await ctx.ui.select(
+        "Live brief children",
+        entries.map((entry) => entry.line),
+      );
+      if (choice === undefined) return;
+      const entry = entries.find((candidate) => candidate.line === choice);
+      if (entry === undefined) return;
+      await manageLiveChild(entry.child, {
+        ui: ctx.ui,
+        mode: ctx.mode,
+        sendToMain: (text) => pi.sendUserMessage(text, { deliverAs: "followUp" }),
+      });
+    },
+  });
+
+  // The human's stop for a background job (Q85). A foreground run is stopped with Esc; a
+  // background job outlives that signal, so it needs its own command.
+  pi.registerCommand("brief-cancel", {
+    description: "Cancel a running background brief job",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        ctx.ui.notify("brief: /brief-cancel needs an interactive UI", "warning");
+        return;
+      }
+      const running = [...jobs.entries()].filter(([, job]) => job.status === "running");
+      if (running.length === 0) {
+        ctx.ui.notify("brief: no background jobs are running", "info");
+        return;
+      }
+
+      const label = ([jobId, job]: [string, BriefJob]): string =>
+        `${jobId} (${job.label ?? "unnamed"})`;
+      const choice = await ctx.ui.select("Cancel a background job", [
+        ...running.map(label),
+        "cancel all",
+      ]);
+      if (choice === undefined) return;
+
+      const targets = choice === "cancel all" ? running : running.filter((entry) => label(entry) === choice);
+      for (const [jobId, job] of targets) {
+        job.controller?.abort();
+        job.status = "cancelled";
+        delete job.controller;
+        activeJobs.delete(jobId);
+        clearStepWidget(job.labels);
+        appendJob(pi, { jobId, status: "cancelled", at: Date.now() });
+      }
+      ctx.ui.notify(`brief: cancelled ${targets.length} job(s)`, "info");
+    },
+  });
+
   pi.registerTool({
     name: "brief",
     label: "Brief",
     description:
-      "Delegate a task to an isolated Pi session and get a bounded digest back. Every run has a hard cost ceiling and reports exact token and cost figures. " +
+      "Delegate a task to an isolated Pi session and get a bounded digest back. Every run reports exact token and cost figures; a ceiling is opt-in. " +
       "Available agents: scout (read-only codebase exploration), worker (general-purpose default, no domain), reviewer (read-only code review). " +
       "Use /agents to list all available agents.",
     parameters: Type.Object({
@@ -391,7 +596,10 @@ export default function briefExtension(pi: ExtensionAPI): void {
                 }),
               ),
               maxTokens: Type.Optional(
-                Type.Number({ description: "Per-child token ceiling; overrides the call-level ceiling." }),
+                Type.Number({
+                  description:
+                    "Per-child token ceiling; overrides the call-level ceiling. The child gets one grace turn to wrap up, so the final figure can exceed it. Omit for unlimited.",
+                }),
               ),
               maxCostUsd: Type.Optional(
                 Type.Number({ description: "Per-child USD ceiling; overrides the call-level ceiling." }),
@@ -415,7 +623,10 @@ export default function briefExtension(pi: ExtensionAPI): void {
                 }),
               ),
               maxTokens: Type.Optional(
-                Type.Number({ description: "Per-child token ceiling; overrides the call-level ceiling." }),
+                Type.Number({
+                  description:
+                    "Per-child token ceiling; overrides the call-level ceiling. The child gets one grace turn to wrap up, so the final figure can exceed it. Omit for unlimited.",
+                }),
               ),
               maxCostUsd: Type.Optional(
                 Type.Number({ description: "Per-child USD ceiling; overrides the call-level ceiling." }),
@@ -427,8 +638,13 @@ export default function briefExtension(pi: ExtensionAPI): void {
         ),
       ),
       skills: Type.Optional(Type.Array(Type.String(), { description: "Skills to arm." })),
-      maxTokens: Type.Optional(Type.Number({ description: "Per-call token ceiling." })),
-      maxCostUsd: Type.Optional(Type.Number({ description: "Per-call USD ceiling." })),
+      maxTokens: Type.Optional(
+        Type.Number({
+          description:
+            "Per-child token ceiling: every step gets this much, it is not a total for the call. Omit for unlimited; the session ceiling is the total.",
+        }),
+      ),
+      maxCostUsd: Type.Optional(Type.Number({ description: "Per-call USD ceiling; omit for unlimited." })),
       timeoutMs: Type.Optional(
         Type.Number({ description: "Wall-clock checkpoint; the session survives for resume." }),
       ),
@@ -474,6 +690,25 @@ export default function briefExtension(pi: ExtensionAPI): void {
       }
       const plan = planned.plan;
       const skills = discoverSkills(ctx.cwd, getAgentDir());
+      // The widget is drawn into the current session's UI (Q87).
+      uiContext = ctx;
+
+      /**
+       * Add the child's spend to the parent's totals (Q85). `appendUsage` is the host's
+       * channel for usage the session's own messages do not carry, so the footer and
+       * `/session` count the children too. The model is the child's own when the agent
+       * sets one, otherwise the parent's.
+       */
+      function recordChildUsage(outcome: BriefOutcome): void {
+        if (outcome.usage === undefined) return;
+        const step = plan.steps.find((entry) => entry.label === outcome.label);
+        const agent = step === undefined ? undefined : agents.find((entry) => entry.name === step.agent);
+        const model =
+          agent?.model ??
+          (ctx.model === undefined ? undefined : `${ctx.model.provider}/${ctx.model.id}`);
+        const { provider, model: modelId } = splitModel(model ?? "");
+        appendChildUsage(pi, outcome.usage, provider, modelId, outcome.label);
+      }
 
       /** Build dispatch deps with a custom onStep callback (no duplication between modes). */
       function makeDeps(onStep: (outcome: BriefOutcome) => void, abort?: AbortSignal): DispatchDeps {
@@ -502,6 +737,14 @@ export default function briefExtension(pi: ExtensionAPI): void {
             ),
           runChild,
           onStep,
+          // The live view holds the same client `runChild` drives, so `steer`/`followUp`/
+          // `abort`/`getMessages` act on the running child (Q82).
+          onClient: (label, agent, client) => {
+            live.add({ label, agent: agent.name, client, startedAt: Date.now(), status: "running" });
+          },
+          onClientEnd: (label) => {
+            live.end(label);
+          },
           now: () => Date.now(),
         };
       }
@@ -516,14 +759,21 @@ export default function briefExtension(pi: ExtensionAPI): void {
           if (oldest !== undefined) jobs.delete(oldest);
         }
         const controller = new AbortController();
-        jobs.set(jobId, { status: "running", steps: jobSteps, controller });
+        const pendingSteps = plan.mode === "single" ? [plan.steps[0]!] : plan.steps;
+        jobs.set(jobId, {
+          status: "running",
+          steps: jobSteps,
+          controller,
+          labels: pendingSteps.map((step) => step.label),
+        });
         appendJob(pi, { jobId, status: "running", at: Date.now() });
 
         // Mark all pending steps as running before execution starts.
-        const pendingSteps = plan.mode === "single" ? [plan.steps[0]!] : plan.steps;
         for (const step of pendingSteps) {
           onStepStart(step.label, step.agent);
         }
+        renderStepWidget();
+        startStepTicker();
         activeJobs.set(jobId, { label: plan.steps[0]?.label, startedAt: Date.now(), status: "running" });
 
         const bgDeps = makeDeps((outcome) => {
@@ -531,11 +781,16 @@ export default function briefExtension(pi: ExtensionAPI): void {
           const job = jobs.get(jobId);
           if (job) job.steps = jobSteps;
           onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
+          renderStepWidget();
+          recordChildUsage(outcome);
+          pi.appendEntry("brief-step", stepEntry(outcome));
         }, controller.signal);
 
         void (async () => {
+          const labels = pendingSteps.map((step) => step.label);
           try {
             const result = await executePlan(plan, bgDeps);
+            clearStepWidget(labels);
             if (result.refused !== undefined) {
               if (!settleJob(jobId, { status: "failed", error: result.refused, steps: jobSteps })) return;
               activeJobs.delete(jobId);
@@ -576,6 +831,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
               at: Date.now(),
             });
           } catch (error) {
+            clearStepWidget(labels);
             if (!settleJob(jobId, { status: "failed", error: String(error), steps: jobSteps })) return;
             activeJobs.delete(jobId);
             appendJob(pi, { jobId, status: "failed", error: String(error), at: Date.now() });
@@ -595,10 +851,17 @@ export default function briefExtension(pi: ExtensionAPI): void {
       for (const step of pendingSteps) {
         onStepStart(step.label, step.agent);
       }
+      renderStepWidget();
+      startStepTicker();
       const deps = makeDeps((outcome) => {
-        if (onUpdate === undefined) return;
         completed.push(outcome);
         onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
+        renderStepWidget();
+        recordChildUsage(outcome);
+        // The display block is appended for every finished step, whether or not the host
+        // gave us `onUpdate`: it is the only per-child view of a `tasks[]` call (Q80).
+        pi.appendEntry("brief-step", stepEntry(outcome));
+        if (onUpdate === undefined) return;
         const blocks = completed.map((entry) => formatResult(entry).content);
         const latest = completed[completed.length - 1]!;
         const formatted = formatResult(latest);
@@ -634,6 +897,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
         result = await executePlan(plan, deps);
       } finally {
         if (progressTicker !== undefined) clearInterval(progressTicker);
+        clearStepWidget();
       }
 
       if (result.refused !== undefined) {
@@ -742,6 +1006,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
         job.status = "cancelled";
         delete job.controller;
         activeJobs.delete(jobId);
+        clearStepWidget(job.labels);
         appendJob(pi, { jobId, status: "cancelled", at: Date.now() });
         return {
           content: [

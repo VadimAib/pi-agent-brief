@@ -31,6 +31,7 @@ argument; reverse calls are not allowed.
 | `src/records.ts` | the only module calling `pi.appendUsage` / `pi.appendEntry` |
 | `src/result.ts` | truncation, envelope, `outputSchema`; pure formatting |
 | `src/ui.ts` | rendering only; never dispatches work |
+| `src/live.ts` | live-child registry, `/brief-live` text builders, transcript overlay; reads and steers a `ChildClient` that `runner.ts` created, never spawns one |
 | `src/agents.ts`, `src/skills.ts` | resolution and validation; no side effects |
 
 `budget.ts` never imports `runner.ts`; `ui.ts` never imports `tool.ts`.

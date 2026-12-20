@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { briefOutputSchema, envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
+import { briefOutputSchema, budgetLine, envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
 
 function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
   return {
@@ -48,6 +48,34 @@ describe("envelopeLine", () => {
   it("carries the status through", () => {
     expect(envelopeLine(outcome({ status: "timeout" }))).toContain(" timeout ");
   });
+
+  it("prints the overshoot when the grace turn crossed the ceiling (Q80)", () => {
+    const line = envelopeLine(outcome({ status: "aborted", tokens: 14_610, maxTokens: 4_000 }));
+    expect(line).toContain("tokens=14610/4000 over=+10610");
+  });
+
+  it("prints no overshoot when the ceiling held", () => {
+    expect(envelopeLine(outcome({ tokens: 4_000, maxTokens: 4_000 }))).not.toContain("over=");
+  });
+
+  it("prints no ceiling when the run was unlimited (Q84)", () => {
+    const line = envelopeLine(outcome({ maxTokens: Number.POSITIVE_INFINITY }));
+    expect(line).toContain("tokens=12400 ");
+    expect(line).not.toContain("tokens=12400/");
+    expect(line).not.toContain("over=");
+  });
+});
+
+describe("budgetLine (Q80)", () => {
+  it("names why the budget ended the run", () => {
+    expect(budgetLine(outcome({ budgetReason: "tokens 14610 > maxTokens 4000" }))).toBe(
+      "[budget] tokens 14610 > maxTokens 4000",
+    );
+  });
+
+  it("is absent when the agent ended the run", () => {
+    expect(budgetLine(outcome())).toBeUndefined();
+  });
 });
 
 describe("formatResult", () => {
@@ -87,6 +115,32 @@ describe("formatResult", () => {
   it("reports truncation in structuredContent too", () => {
     const formatted = formatResult(outcome({ text: "a\nb\nc" }), { maxLines: 1 });
     expect(formatted.structuredContent.truncated).toBe(true);
+  });
+
+  it("puts the budget reason on its own line after the envelope (Q80)", () => {
+    const formatted = formatResult(
+      outcome({ status: "aborted", tokens: 14_610, maxTokens: 4_000, budgetReason: "still over after the grace turn" }),
+    );
+    const [first, second] = formatted.content.split("\n");
+    expect(first).toContain("over=+10610");
+    expect(second).toBe("[budget] still over after the grace turn");
+    expect(formatted.structuredContent.over).toBe(10_610);
+    expect(formatted.structuredContent.budgetReason).toBe("still over after the grace turn");
+  });
+
+  it("reports over=0 and budgetReason=null when the ceiling held", () => {
+    const formatted = formatResult(outcome());
+    expect(formatted.structuredContent.over).toBe(0);
+    expect(formatted.structuredContent.budgetReason).toBeNull();
+  });
+
+  it("uses null for an unlimited ceiling, because Infinity is not JSON (Q84)", () => {
+    const formatted = formatResult(outcome({ maxTokens: Number.POSITIVE_INFINITY }));
+    expect(formatted.structuredContent.maxTokens).toBeNull();
+    expect(formatted.structuredContent.over).toBe(0);
+    expect(JSON.parse(JSON.stringify(formatted.structuredContent))).toEqual(
+      formatted.structuredContent,
+    );
   });
 });
 

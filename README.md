@@ -1,6 +1,6 @@
 # pi-agent-brief
 
-Brief an isolated agent, get a bounded digest back — with a hard cost ceiling.
+Brief an isolated agent, get a bounded digest back — with an optional hard cost ceiling.
 
 `pi-agent-brief` is a Pi extension that delegates work to isolated Pi sessions and returns
 a bounded, costed result. It exposes **one tool, `brief`**, with three modes:
@@ -9,9 +9,11 @@ a bounded, costed result. It exposes **one tool, `brief`**, with three modes:
 - `tasks` — up to 8 independent tasks, four at a time by default
 - `chain` — sequential steps; each sees the previous step's output
 
-It competes on one axis only: **cost and predictability**. Every run has a ceiling it
-cannot exceed, every run reports exact token and cost figures, and the session refuses to
-start new work when the budget is gone.
+It competes on one axis only: **cost and predictability**. Every run reports exact token
+and cost figures. A ceiling is opt-in: set `maxTokens`/`maxCostUsd` (or the session flags)
+and the run cannot exceed it; omit them and the child runs until it finishes, bounded only
+by the model's context window and your abort. A session that has a ceiling and has spent
+it refuses to start new work.
 
 ---
 
@@ -26,12 +28,12 @@ pi -ne -e ./index.ts   # loads the checkout in a throwaway session
 the checkout. Once published: `pi install npm:pi-agent-brief`.
 
 The extension registers the `brief` tool, the `/agents` command, the `/brief-usage`
-command and the `/brief-progress` command. Two flags control the
-session budget; a third sets how many children run at once:
+command, the `/brief-progress` command, the `/brief-live` command and the `/brief-cancel`
+command. Two flags control the session budget; a third sets how many children run at once:
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--brief-max-tokens` | Per-session token ceiling | `1000000` |
+| `--brief-max-tokens` | Per-session token ceiling | unlimited |
 | `--brief-max-cost-usd` | Per-session USD ceiling, enforced only when the provider reports cost | none |
 | `--brief-max-concurrent` | Concurrent children in `tasks[]`, clamped to the 8-step ceiling | `4` |
 
@@ -95,14 +97,17 @@ brief({
 - `context` is a call-scoped block prepended to the child prompt: task scope, check
   command, known facts. It does not duplicate `AGENTS.md`, which Pi injects as repository
   context automatically.
-- `maxTokens` and `maxCostUsd` set a per-call ceiling; they layer over the agent's
-  `.md` values over the global constant (call > agent > global). A `tasks[]`/`chain[]`
+- `maxTokens` and `maxCostUsd` set a per-child ceiling; they layer over the agent's
+  `.md` values over the global constant (step > call > agent > global). A `tasks[]`/`chain[]`
   step may carry its own `maxTokens`/`maxCostUsd`, giving that child its own isolated
-  ceiling (see "Per-child budget isolation").
+  ceiling (see "Per-child budget isolation"). The call-level value is **not a total for the
+  call**: every step gets that much, and the session ceiling is the total. Omit both and
+  the child is unlimited.
 - `timeoutMs` is a wall-clock checkpoint. When it fires, the child is asked to wrap up and
   the session file survives so `resume` can point at it. There is **no default**: a run is
-  bounded by its token and cost ceilings, not by a clock, so a child that needs ten minutes
-  gets ten minutes. Pass `timeoutMs` when you want a deadline.
+  bounded by its ceilings when set, by the model's context window, and by your abort, not
+  by a clock, so a child that needs ten minutes gets ten minutes. Pass `timeoutMs` when you
+  want a deadline.
 - **Stopping a run.** Abort the parent turn (Esc) and the child is aborted and stopped with
   it; a `chain` starts no further step. With no default time ceiling this is the stop, and
   it costs nothing to use: the child's session file is still reported, so `resume` works
@@ -139,6 +144,41 @@ to a fixed bound (nothing is condensed — only cut):
 [truncated: 340 lines, 51200 bytes total]
 ```
 
+With no ceiling (the default), the envelope has no `/max` and `structuredContent.maxTokens`
+is `null`:
+
+```
+[scout ok tokens=12400 left=588000 cost=$0.0123 ctx=8% session=/sessions/child.jsonl]
+```
+
+When the budget, not the agent, ended the run, the envelope also carries the overshoot and
+why:
+
+```
+[reviewer aborted tokens=14610/4000 over=+10610 left=961190 cost=$0.0000 ctx=1% session=...]
+[budget] tokens 14610 > maxTokens 4000; still over after the grace turn
+```
+
+Each finished step of a `tasks[]` or `chain[]` call also gets its own display block in the
+transcript, so four children are four blocks rather than one concatenated message. The
+block is a custom session entry: it renders live, survives `/resume`, and never enters the
+LLM context, so it costs no tokens. It keeps a short preview of the digest; the full text
+is in the tool result.
+
+While the call runs, a widget above the editor shows the launch view: one row per child
+from the moment it starts, so four children are four rows, not one line:
+
+```
+brief · session 14000 tokens
+▸ survey (scout) · 12s
+▸ review (reviewer) · 8s
+✓ inventory (scout) · 3400 tokens
+```
+
+The widget is a UI surface, not a message: it costs no context tokens. The three surfaces
+are deliberate: **widget = launch**, **`brief-step` entry = result**, **tool result =
+what the model reads**.
+
 Fields:
 
 - `label` — the step's display identity
@@ -147,7 +187,13 @@ Fields:
   the body says which when the child had no final message
 - `tokens` / `maxTokens` — spend vs. ceiling for this call. `maxTokens` is the *effective*
   ceiling: when the session has less left than the per-call ceiling, it is clamped to what
-  remains, so the number here is always the one that was enforced
+  remains, so the number here is always the one that was enforced. With no ceiling, the
+  envelope prints `tokens=N` and `structuredContent.maxTokens` is `null`
+- `over` — present only when the grace turn pushed the run past `maxTokens`; the figure is
+  how far past. The ceiling is soft by one turn (see "Budget model"), so this is the
+  documented overshoot made visible, not a ceiling that was ignored
+- `[budget] ...` — a second line naming why the budget ended the run, absent when the agent
+  ended it
 - `left` — session tokens left after this run, so the model can decide whether to start
   more work without a second call
 - `cost` — `$0.0000`, or `cost=unavailable` when the provider reported no usable figure
@@ -164,10 +210,11 @@ is no `resume` viewer in v1.
 
 ### Session spend
 
-The session ceiling is checked against tokens *committed* — spent plus the worst case of
-steps still running — not spent alone. A `tasks[]` call therefore cannot breach the
-ceiling by starting four children before any of them reports usage: each step reserves its
-per-call ceiling, clamped to what is left, and the clamp is what `maxTokens` shows.
+When a session ceiling is set, it is checked against tokens *committed* — spent plus the
+worst case of steps still running — not spent alone. A `tasks[]` call therefore cannot
+breach the ceiling by starting four children before any of them reports usage: each step
+reserves its per-call ceiling, clamped to what is left, and the clamp is what `maxTokens`
+shows. With no session ceiling (the default), nothing is reserved and nothing is refused.
 
 `/brief-usage` prints the session total, the headroom and a per-label breakdown read from
 the durable run records, so it survives compaction and a restart:
@@ -179,6 +226,10 @@ brief usage — session 412000/1000000 tokens (588000 left), cost $0.0123
   worker     1     2300   $0.0000  ok 2026-12-19 14:05
   total      3    27100   $0.0246
 ```
+
+Each finished child's usage is also recorded with `pi.appendUsage` (kind `subagent`), so
+the host's own footer and `/session` totals count the children, not just the parent. The
+record is metadata: it does not enter the LLM context.
 
 `/brief-progress` shows what `brief` is doing right now: active background jobs with their
 elapsed time, active `tasks[]` steps with their token spend and context fill, and the
@@ -208,6 +259,68 @@ brief progress — 2 agent(s) running; survey (scout): 12s; review (reviewer): 8
 ```
 
 This appears automatically in the parent session while `tasks[]` or `chain[]` executes.
+
+### Compaction
+
+The host auto-compacts when a child reaches the model's context window (default
+`compaction.enabled: true`, `reserveTokens: 16384`, `keepRecentTokens: 20000`). The child
+continues on a compacted context. The spend counter does **not** reset: `tokens` and the
+session total keep accumulating, and a ceiling still counts the whole run. `ctx=` drops
+after compaction because it is the context fill, not the spend. The summarisation call
+itself is counted too: the host reports it on `compaction_end`, and `brief` adds it to the
+same accumulators.
+
+### Watching and steering a running child: `/brief-live`
+
+Pi has no tab bar, so the live view is an overlay over the child process that is already
+running. `/brief-live` lists the children the parent can still reach, with elapsed time,
+token spend and status:
+
+```
+survey (scout) — 12s, 34000 tokens running
+review (reviewer) — 8s, 12000 tokens running
+```
+
+Selecting one opens a menu:
+
+- **watch the transcript** — a read-only overlay of the child's messages, refreshed on
+  `message_end`, `tool_execution_end` and `turn_end`. `Esc` closes it, `r` refreshes.
+- **steer** — a message the child sees after its current tool calls. Use it to redirect a
+  child that is going the wrong way.
+- **follow up** — a message the child sees after the current turn.
+- **abort** — stop the child. Its tokens are already spent; the session file stays for
+  `resume`.
+- **send to the main session** — pull the child's last assistant text into the main
+  session, either as an envelope plus a 1 000-character preview or as the full digest. The
+  preview is the default because the full digest is the only thing here that costs
+  main-session tokens (up to 50 KB, roughly 12-13 k tokens), and on a foreground call it
+  duplicates the tool result. While the main session is streaming the message is queued as
+  a follow-up; when it is idle (a background job) it starts a turn.
+
+The overlay and the menu cost no main-session tokens: they read the child over RPC and
+render in the TUI. Only "send to the main session" adds a message to the main context, and
+you choose its size. The child cannot push into the main session — it is a separate
+process — so the parent pulls.
+
+A child is reachable while `brief` is awaiting it. Once the run returns, the digest is in
+the tool result and the child is stopped; `/brief-live` then lists it as `done` until the
+next session starts. The listing reads each running child's `getSessionStats()` before it
+renders, so the token figure is current, not the value from the last finished step.
+
+### Stopping a background job: `/brief-cancel`
+
+A foreground run is stopped with Esc: the parent turn aborts, the signal reaches every
+child, and a `chain` starts no further step. A background job deliberately outlives that
+signal, so it has its own command:
+
+```
+/brief-cancel
+```
+
+It lists the running jobs and offers each one plus `cancel all`. Cancelling aborts the
+job's controller, which aborts its children, and records the job as `cancelled` — a
+cancelled job never comes back as `completed` when its last child returns. `/brief-live`
+→ abort stops one child; `/brief-cancel` stops the job.
 
 ---
 
@@ -253,29 +366,40 @@ to be copied into `.pi/` first.
 
 ## Budget model
 
-Two ceilings, three levels:
+**There is no default ceiling.** A run is bounded by what you set, by the model's context
+window, and by your abort (Esc). `maxTokens`/`maxCostUsd` are opt-in: omit them and the
+child runs until it finishes. This is deliberate (Q84): a giant project review needs more
+than any fixed default, and a ceiling that silently truncates the work is worse than no
+ceiling at all.
+
+Ceilings have three levels:
 
 | Level | Source | Precedence |
 |---|---|---|
-| Global constant | `src/budget.ts` | lowest |
+| Global constant | `src/budget.ts` | lowest (unlimited) |
 | Agent `.md` | `max_tokens`, `max_cost_usd` frontmatter | middle |
-| Per call | `maxTokens`, `maxCostUsd` tool parameters | highest |
+| Per call / per step | `maxTokens`, `maxCostUsd` tool parameters | highest |
 
 Each field resolves independently: a call that sets only `maxTokens` still inherits the
-agent's `maxCostUsd`.
+agent's `maxCostUsd`. A step's own `maxTokens`/`maxCostUsd` wins over the call-level value
+(Q78).
 
-- **Tokens are always enforced.** USD is enforced only when a ceiling is set *and* the
-  provider reports a usable cost figure. If the provider reports none, the report says
-  `cost=unavailable` rather than silently skipping the ceiling — a USD ceiling enforced on
-  an estimate is a weaker promise than one enforced on a billed figure, and the report says
-  which.
+- **Tokens are enforced only when a ceiling is set.** USD is enforced only when a ceiling
+  is set *and* the provider reports a usable cost figure. If the provider reports none, the
+  report says `cost=unavailable` rather than silently skipping the ceiling — a USD ceiling
+  enforced on an estimate is a weaker promise than one enforced on a billed figure, and the
+  report says which.
 - **The ceiling is inclusive:** `tokens > maxTokens` fires; `tokens === maxTokens` does not.
 - **One ceiling, one grace turn.** The turn that crosses the ceiling returns `wrap-up`; the
   next turn that is still over returns `abort`. The overshoot is a documented guarantee
-  boundary, not a bug.
+  boundary, not a bug. It is visible: the envelope prints `over=+N` and a `[budget]` line
+  naming the ceiling that fired. A ceiling below one turn of context (roughly 10 000 tokens
+  for a reviewer) will cross on the first tool-result turn and abort after the grace turn,
+  so pick a ceiling that leaves room for at least two turns.
 - **A session that is already over its ceiling refuses to start**, naming the figure and the
-  flag (`brief-max-tokens` or `brief-max-cost-usd`). There is no override parameter — the
-  model cannot raise its own ceiling.
+  flag (`brief-max-tokens` or `brief-max-cost-usd`). This only applies when a session
+  ceiling is set; with the default there is nothing to exhaust. There is no override
+  parameter — the model cannot raise its own ceiling.
 - The session budget lives in a durable `appendEntry` record, not in message sums, so
   compaction cannot reset it.
 
@@ -293,10 +417,16 @@ brief({
 })
 ```
 
-The session budget reserves only the child fixed cost (2 500 tokens) per concurrent step
-instead of the full per-call ceiling, so 4 children can start simultaneously with only
-10 000 reserved. Each child is independently capped at its own ceiling — a runaway child
-cannot drain the session budget or block siblings from starting.
+When a session ceiling is set, the session budget reserves only the child fixed cost
+(2 500 tokens) per concurrent step instead of the full per-call ceiling, so 4 children can
+start simultaneously with only 10 000 reserved. Each child is independently capped at its
+own ceiling — a runaway child cannot drain the session budget or block siblings from
+starting.
+
+The call-level `maxTokens` is the default for *each* child, not a total that the steps
+share. To give four children 4 000 each, pass `maxTokens: 4000` once; to give them
+different ceilings, set `maxTokens` on each step. The session ceiling
+(`--brief-max-tokens`, unlimited by default) is the total.
 
 ---
 
@@ -348,11 +478,26 @@ Defined in `src/permissions.ts`, not borrowed from a library:
 
 ---
 
+## Checkout plus an installed copy
+
+If the package is installed under `~/.pi/agent/npm` and you run the checkout with
+`pi -ne -e ./index.ts`, a child spawned by `brief` used to fail with `Tool "brief"
+conflicts with <checkout>`: the parent's `-ne` does not reach the child, and the shipped
+agents have `extensions: true`, so the child discovered the installed copy. Fixed in Q88:
+`isCheckoutEntry` detects a checkout (not under the agent dir or `cwd/.pi/extensions`) and
+the child is started with `-ne` plus the explicit `--extension`. Installed and
+project-install cases keep `extensions: true` and are discovered at the same path, so the
+host's path-based conflict check does not fire.
+
 ## What's not in v1
 
-Widget, `steer`, workflow engine, fan-out over a list, iterate-until criterion, worktree
-management, nested delegation, model fallback chains, benchmark-informed model selection,
-and a `resume` viewer. Automated integration testing against a real Pi is deferred.
+A full interactive widget/fleet view (the small launch widget is in, Q87), `steer` as a
+`brief` *tool parameter* (the human-driven `/brief-live` steer is in), workflow engine,
+fan-out over a list, iterate-until criterion, worktree management, nested delegation,
+model fallback chains, benchmark-informed model selection, and a `resume` viewer.
+Automated integration via `pi-coding-agent-test` is rejected (Q89): it pulls `playwright`
+and `node-pty` for one or two scenarios. The real-spawn gap is covered by the smoke test
+and the e2e matrix; the TUI overlay and widget stay manually verified.
 `temperature`/`seed` are forced on the
 request, but whether a given provider honours them is outside this extension's control.
 
@@ -362,4 +507,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-20, version 0.6.0.*
+*Last updated: 2026-12-20, version 0.7.0.*

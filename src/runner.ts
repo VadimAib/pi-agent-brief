@@ -18,11 +18,11 @@
 
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RpcClient } from "@earendil-works/pi-coding-agent";
+import { RpcClient, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig, ThinkingLevel } from "./agents.ts";
-import { emptyBudget, recordUsage, type BudgetScope, type BudgetState, type UsageLike } from "./budget.ts";
+import { emptyBudget, recordUsage, addUsage, type BudgetScope, type BudgetState, type UsageLike, type UsageTotals } from "./budget.ts";
 import { parsePermissionRules, type PermissionRule } from "./permissions.ts";
 import type { BriefStatus } from "./result.ts";
 
@@ -151,10 +151,14 @@ export interface ChildClient {
   onEvent(listener: (event: unknown) => void): () => void;
   getStderr(): string;
   prompt(message: string): Promise<unknown>;
+  /** Interrupt after the current tool calls (Q82). */
+  steer(message: string): Promise<unknown>;
   followUp(message: string): Promise<unknown>;
   abort(): Promise<void>;
   waitForIdle(timeout?: number): Promise<void>;
   getSessionStats(): Promise<ChildStats>;
+  /** The child's messages, for the live view (Q82). */
+  getMessages(): Promise<unknown[]>;
   getLastAssistantText(): Promise<string | null>;
   /** Reopen a saved session, so a run that hit a ceiling can continue (Q65). */
   switchSession(path: string): Promise<unknown>;
@@ -216,17 +220,33 @@ export function resolveChildThinking(
  *
  * `--no-session` is deliberately absent — see Q42.
  */
+/**
+ * True when this package was loaded from a path the child will not discover, so the child
+ * must be started with `-ne` to avoid loading a second copy of the same tools (Q88).
+ *
+ * The installed copy (under the agent dir) and a project install (under `.pi/extensions`)
+ * are discovered by the child at the same path, so they do not conflict. A checkout loaded
+ * with `-e` is not discovered; without `-ne` the child discovers the installed copy and the
+ * host rejects the duplicate `brief` tool and flags.
+ */
+export function isCheckoutEntry(entry: string, agentDir: string, cwd: string): boolean {
+  const resolved = resolve(entry);
+  const roots = [resolve(agentDir), resolve(cwd, ".pi", "extensions")];
+  return !roots.some((root) => resolved === root || resolved.startsWith(`${root}${sep}`));
+}
+
 export function buildArgs(
   agent: AgentConfig,
   extensionPath?: string,
   thinking: ThinkingLevel | undefined = agent.thinking,
+  noExtensions = false,
 ): string[] {
   const args: string[] = [];
 
-  // `extensions: false` means the child inherits no discovered extension (Q45). Without
-  // `-ne` the child discovers the installed copy of this package and conflicts with the
-  // explicit `--extension` below, so the field was parsed and silently dropped.
-  if (agent.extensions === false) args.push("-ne");
+  // `extensions: false` means the child inherits no discovered extension (Q45). A checkout
+  // entry is not discovered by the child, so without `-ne` the child discovers the
+  // installed copy and conflicts with the explicit `--extension` (Q88).
+  if (agent.extensions === false || noExtensions) args.push("-ne");
   if (extensionPath !== undefined) args.push("--extension", extensionPath);
   if (thinking !== undefined) args.push("--thinking", thinking);
   if (agent.tools !== undefined) {
@@ -273,7 +293,14 @@ export function createClient(
     env,
     ...(cliPath === undefined ? {} : { cliPath }),
     ...(model === undefined ? {} : model),
-    args: buildArgs(agent, extensionPath, thinking),
+    // A checkout entry is not discovered by the child; `-ne` keeps it from loading the
+    // installed copy and conflicting with the explicit `--extension` (Q88).
+    args: buildArgs(
+      agent,
+      extensionPath,
+      thinking,
+      extensionPath !== undefined && isCheckoutEntry(extensionPath, getAgentDir(), cwd),
+    ),
   });
 
   const stop = client.stop.bind(client);
@@ -305,7 +332,7 @@ export function composePrompt(
 }
 
 /** Pull usage out of a `message_end` for an assistant message, and nothing else. */
-export function assistantUsage(event: unknown): UsageLike | undefined {
+export function assistantUsage(event: unknown): UsageTotals | undefined {
   if (typeof event !== "object" || event === null) return undefined;
   const record = event as { type?: unknown; message?: unknown };
   if (record.type !== "message_end") return undefined;
@@ -314,7 +341,23 @@ export function assistantUsage(event: unknown): UsageLike | undefined {
   const fields = message as { role?: unknown; usage?: unknown };
   if (fields.role !== "assistant") return undefined;
   if (typeof fields.usage !== "object" || fields.usage === null) return undefined;
-  return fields.usage as UsageLike;
+  return fields.usage as UsageTotals;
+}
+
+/**
+ * The summarisation call's usage, from a `compaction_end` event (Q86). The host emits
+ * `compaction_end` with `result.usage`, not a `message_end`, so a runner that only listens
+ * to `message_end` undercounts the spend by the compaction call.
+ */
+export function compactionUsage(event: unknown): UsageTotals | undefined {
+  if (typeof event !== "object" || event === null) return undefined;
+  const record = event as { type?: unknown; result?: unknown; aborted?: unknown };
+  if (record.type !== "compaction_end" || record.aborted === true) return undefined;
+  const result = record.result;
+  if (typeof result !== "object" || result === null) return undefined;
+  const usage = (result as { usage?: unknown }).usage;
+  if (typeof usage !== "object" || usage === null) return undefined;
+  return usage as UsageTotals;
 }
 
 /**
@@ -416,6 +459,11 @@ export interface RunOutcome {
   stderr: string;
   /** Set when the budget, not the agent, ended the run. */
   budgetReason?: string;
+  /**
+   * The child's accumulated usage, so the parent can add it to its own totals with
+   * `pi.appendUsage` (Q85). Absent when the child reported no `message_end`.
+   */
+  usage?: UsageTotals;
 }
 
 const SEVERITY = { ok: 0, "wrap-up": 1, abort: 2 } as const;
@@ -445,10 +493,15 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
   let budgetReason: string | undefined;
   let wrappedUp = false;
   let aborted = false;
+  /** The child's own usage, summed across turns, for the parent's `appendUsage` (Q85). */
+  let childUsage: UsageTotals | undefined;
 
   const unsubscribe = client.onEvent((event) => {
-    const usage = assistantUsage(event);
+    // A turn's usage arrives on `message_end`; the compaction summarisation call arrives on
+    // `compaction_end` instead. Both are spend, so both feed the same accumulators (Q86).
+    const usage = assistantUsage(event) ?? compactionUsage(event);
     if (usage === undefined) return;
+    childUsage = addUsage(childUsage, usage);
 
     const callResult = recordUsage(call, usage, callLimits);
     call = callResult.state;
@@ -544,5 +597,6 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     stderr,
   };
   if (budgetReason !== undefined) outcome.budgetReason = budgetReason;
+  if (childUsage !== undefined) outcome.usage = childUsage;
   return outcome;
 }

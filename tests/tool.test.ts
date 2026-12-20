@@ -282,10 +282,23 @@ describe("executePlan", () => {
     expect(requests[0]?.callLimits.maxTokens).toBe(500);
   });
 
-  it("falls back to the global constant when neither sets one", async () => {
+  it("falls back to the session remaining when neither sets a ceiling (Q84)", async () => {
     const { deps, requests } = harness([agent("worker")]);
     await executePlan({ mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] }, deps);
-    expect(requests[0]?.callLimits.maxTokens).toBe(150_000);
+    // The global default is unlimited, so the only bound is what the session has left.
+    expect(requests[0]?.callLimits.maxTokens).toBe(1_000_000);
+  });
+
+  it("is unlimited when neither the call nor the session sets a ceiling", async () => {
+    const { deps, requests } = harness([agent("worker")]);
+    deps.sessionLimits = { maxTokens: Number.POSITIVE_INFINITY };
+    const result = await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] },
+      deps,
+    );
+    expect(requests[0]?.callLimits.maxTokens).toBe(Number.POSITIVE_INFINITY);
+    // No session ceiling means no headroom figure: `Infinity - tokens` is not a number.
+    expect(result.outcomes[0]?.sessionRemaining).toBeUndefined();
   });
 });
 
@@ -295,6 +308,7 @@ describe("executePlan: per-step budget (Q78)", () => {
     await executePlan(
       {
         mode: "tasks",
+        maxTokens: 150_000,
         steps: [
           { agent: "worker", task: "a", label: "a", maxTokens: 30_000 },
           { agent: "worker", task: "b", label: "b" },
@@ -304,6 +318,17 @@ describe("executePlan: per-step budget (Q78)", () => {
     );
     expect(requests[0]?.callLimits.maxTokens).toBe(30_000);
     expect(requests[1]?.callLimits.maxTokens).toBe(150_000);
+  });
+
+  it("does not turn a step's maxCostUsd into a 0-token ceiling (Q84)", async () => {
+    const { deps, requests } = harness([agent("worker")]);
+    await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w", maxCostUsd: 0.25 }] },
+      deps,
+    );
+    // The step sets no token ceiling, so the token ceiling is the session remaining, not 0.
+    expect(requests[0]?.callLimits.maxTokens).toBe(1_000_000);
+    expect(requests[0]?.callLimits.maxCostUsd).toBe(0.25);
   });
 
   it("uses a step's own maxCostUsd instead of the plan-level ceiling", async () => {
@@ -438,6 +463,43 @@ describe("executePlan: progress and resume (Q63, Q65)", () => {
     );
     expect(result.refused).toBeDefined();
     expect(h.steps).toEqual([]);
+  });
+
+  it("carries the budget reason into the outcome, so the envelope can name it (Q80)", async () => {
+    const h = harness([agent("worker")], [
+      outcome("stopped", {
+        status: "aborted",
+        tokens: 14_610,
+        budgetReason: "tokens 14610 > maxTokens 4000; still over after the grace turn",
+      }),
+    ]);
+    const result = await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }], maxTokens: 4_000 },
+      h.deps,
+    );
+    expect(result.outcomes[0]!.budgetReason).toContain("still over after the grace turn");
+    expect(h.steps[0]!.budgetReason).toContain("still over after the grace turn");
+  });
+
+  it("carries the child's usage into the outcome, so the parent can record it (Q85)", async () => {
+    const h = harness([agent("worker")], [
+      outcome("done", {
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01, totalFromProvider: true },
+        },
+      }),
+    ]);
+    const result = await executePlan(
+      { mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] },
+      h.deps,
+    );
+    expect(result.outcomes[0]!.usage?.totalTokens).toBe(15);
+    expect(h.steps[0]!.usage?.cost.total).toBeCloseTo(0.01);
   });
 
   it("passes the resume path to the child", async () => {

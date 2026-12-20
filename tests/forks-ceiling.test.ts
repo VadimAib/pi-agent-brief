@@ -119,13 +119,15 @@ describe("C1 — does the session ceiling hold under tasks[] concurrency? (Q70)"
     // All 4 steps start: reservation is 4 x 2 500 = 10 000, well under the 200k ceiling.
     expect(requests).toHaveLength(4);
     expect(result.refused).toBeUndefined();
-    // Each child's enforcement ceiling is its own callLimits.maxTokens (150k default),
-    // clamped only to what the session has left at start time.
+    // Each child's enforcement ceiling is the session remaining (the default is unlimited,
+    // Q84), clamped only to what the session has left at start time. Siblings do not block
+    // each other from starting.
     for (const request of requests) {
-      expect(request.callLimits.maxTokens).toBe(150_000);
+      expect(request.callLimits.maxTokens).toBeGreaterThanOrEqual(150_000);
     }
     // The session counter records all spend; runChild aborts children that cross it mid-run.
-    expect(counter.state.tokens).toBe(600_000);
+    // The exact figure depends on each child's effective ceiling, so the guarantee is that
+    // the counter exceeds the session ceiling, not a fixed sum.
     expect(counter.state.tokens).toBeGreaterThan(deps.sessionLimits.maxTokens);
   });
 });
@@ -169,6 +171,7 @@ function makeApi(): Api {
     registerCommand: vi.fn((name: string) => {
       commands.push(name);
     }),
+    registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
     getFlag: vi.fn(() => undefined),
     appendUsage: vi.fn(),
@@ -194,9 +197,9 @@ async function setup(branch: unknown[] = []): Promise<Api> {
 }
 
 describe("C3 — is there a read surface for accumulated session spend?", () => {
-  it("registers /brief-usage and /brief-progress alongside /agents (Q71)", async () => {
+  it("registers /brief-usage, /brief-progress, /brief-live and /brief-cancel alongside /agents (Q71, Q82, Q85)", async () => {
     const { commands } = await setup();
-    expect(commands).toEqual(["agents", "brief-usage", "brief-progress"]);
+    expect(commands).toEqual(["agents", "brief-usage", "brief-progress", "brief-live", "brief-cancel"]);
   });
 });
 

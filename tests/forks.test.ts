@@ -39,12 +39,14 @@ type Handler = (...args: any[]) => any;
 interface Api {
   api: any;
   handlers: Record<string, Handler[]>;
+  commands: Record<string, Handler>;
   tool: (name?: string) => any;
 }
 
 function makeApi(): Api {
   const handlers: Record<string, Handler[]> = {};
   const definitions: Record<string, any> = {};
+  const commands: Record<string, Handler> = {};
   const api = {
     on: vi.fn((event: string, handler: Handler) => {
       (handlers[event] ??= []).push(handler);
@@ -53,15 +55,18 @@ function makeApi(): Api {
     registerTool: vi.fn((tool: any) => {
       definitions[tool.name] = tool;
     }),
-    registerCommand: vi.fn(),
+    registerCommand: vi.fn((name: string, options: { handler: Handler }) => {
+      commands[name] = options.handler;
+    }),
+    registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
     getFlag: vi.fn(() => undefined),
     appendUsage: vi.fn(),
     appendEntry: vi.fn(),
     events: { on: vi.fn(), emit: vi.fn() },
-    ui: { notify: vi.fn() },
+    ui: { notify: vi.fn(), setWidget: vi.fn() },
   };
-  return { api, handlers, tool: (name = "brief") => definitions[name] };
+  return { api, handlers, commands, tool: (name = "brief") => definitions[name] };
 }
 
 function outcome(text: string): RunOutcome {
@@ -131,6 +136,43 @@ describe("F25 — is there a progress channel? (implemented, Q63)", () => {
   });
 });
 
+describe("Q80 — one display block per child", () => {
+  it("appends a brief-step entry per finished step", async () => {
+    const made = await setup();
+    mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
+
+    await made.tool().execute(
+      "call-1",
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const appended = made.api.appendEntry.mock.calls.filter(
+      ([type]: [string]) => type === "brief-step",
+    );
+    expect(appended).toHaveLength(2);
+    expect(appended.map(([, data]: [string, { label: string }]) => data.label)).toEqual([
+      "first",
+      "second",
+    ]);
+  });
+
+  it("keeps the digest out of the entry, so the session file does not hold it twice", async () => {
+    const made = await setup();
+    mocks.runChild.mockImplementation(async () => outcome("x".repeat(5_000)));
+
+    await made.tool().execute("call-1", { task: "one" }, undefined, undefined, ctx);
+
+    const [, data] = made.api.appendEntry.mock.calls.find(
+      ([type]: [string]) => type === "brief-step",
+    )!;
+    expect(data.preview).toHaveLength(1_000);
+    expect(data.previewTruncated).toBe(true);
+  });
+});
+
 describe("F31 — what shape does a multi-step result have? (implemented, Q64)", () => {
   it("structuredContent carries every step in `steps`, and the last step on top", async () => {
     const { tool } = await setup();
@@ -195,6 +237,103 @@ describe("F27 / F30 — parameters the tool does and does not have", () => {
   it("F30: background parameter exists, parent turn may return immediately", async () => {
     const { tool } = await setup();
     expect(Object.keys(tool().parameters.properties)).toContain("background");
+  });
+});
+
+describe("Q87 — the live step widget", () => {
+  it("shows one row per child from the start, then clears when the call is over", async () => {
+    const made = makeApi();
+    briefExtension(made.api);
+    const uiCtx = {
+      ...ctx,
+      hasUI: true,
+      ui: { setWidget: vi.fn(), notify: vi.fn() },
+    };
+    await made.handlers.session_start![0]!({}, uiCtx);
+    mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
+
+    await made.tool().execute(
+      "call-1",
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      undefined,
+      undefined,
+      uiCtx,
+    );
+
+    const rows = uiCtx.ui.setWidget.mock.calls
+      .map((call: unknown[]) => call[1])
+      .filter((value: unknown): value is string[] => Array.isArray(value));
+    expect(rows.some((value) => value.some((row) => row.includes("first")))).toBe(true);
+    expect(rows.some((value) => value.some((row) => row.includes("second")))).toBe(true);
+    // The widget is cleared when the call is over.
+    expect(uiCtx.ui.setWidget).toHaveBeenLastCalledWith("brief-steps", undefined);
+  });
+});
+
+describe("Q85 — the parent counts the child's spend and can cancel a job", () => {
+  it("records each child's usage with appendUsage", async () => {
+    const made = await setup();
+    mocks.runChild.mockImplementation(async () => ({
+      ...outcome("done"),
+      usage: {
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01, totalFromProvider: true },
+      },
+    }));
+
+    await made.tool().execute(
+      "call-1",
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const calls = made.api.appendUsage.mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[0]![0]).toMatchObject({ kind: "subagent", note: "first" });
+    expect(calls[1]![0]).toMatchObject({ kind: "subagent", note: "second" });
+  });
+
+  it("/brief-cancel aborts a running job and records it as cancelled", async () => {
+    const made = await setup();
+    let seen: AbortSignal | undefined;
+    mocks.runChild.mockImplementation(async (request: RunRequest) => {
+      seen = request.signal;
+      await new Promise<void>((resolve) => {
+        request.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { ...outcome("stopped"), status: "aborted" as const };
+    });
+
+    const start = await made.tool().execute(
+      "call-1",
+      { task: "x", background: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const jobId = start.structuredContent!.jobId;
+
+    const select = vi.fn(async () => "cancel all");
+    await made.commands["brief-cancel"]!("", {
+      ui: { select, notify: vi.fn() },
+      hasUI: true,
+      mode: "tui",
+    });
+
+    expect(seen?.aborted).toBe(true);
+    const cancelled = made.api.appendEntry.mock.calls.find(
+      ([type, data]: [string, { jobId?: string; status?: string }]) =>
+        type === "agent-brief:job" && data.jobId === jobId && data.status === "cancelled",
+    );
+    expect(cancelled).toBeDefined();
+    // Let the aborted run settle so the test does not leave a pending promise.
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 });
 

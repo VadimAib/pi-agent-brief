@@ -33,4 +33,3 @@ jobs:
 
       - name: Smoke test against the local Pi CLI
         run: node tests/smoke.mjs
-        continue-on-error: true

@@ -13,7 +13,7 @@
 
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { formatCost } from "./budget.ts";
+import { UNLIMITED, ceilingOrNull, formatCost, formatTokens, type UsageTotals } from "./budget.ts";
 
 export type BriefStatus = "ok" | "timeout" | "aborted" | "denied" | "error" | "refused";
 
@@ -30,6 +30,7 @@ export interface BriefOutcome {
   label: string;
   status: BriefStatus;
   tokens: number;
+  /** The effective ceiling, or `Infinity` when the run was unlimited (Q84). */
   maxTokens: number;
   /** `undefined` when the provider reported no usable cost. */
   cost: number | undefined;
@@ -38,6 +39,10 @@ export interface BriefOutcome {
   sessionFile: string | undefined;
   /** Session tokens left after this run, or `undefined` when the ceiling is unknown. */
   sessionRemaining?: number;
+  /** Set when the budget, not the agent, ended the run (Q80). */
+  budgetReason?: string;
+  /** The child's accumulated usage, so the parent can record it with `appendUsage` (Q85). */
+  usage?: UsageTotals;
   text: string;
 }
 
@@ -46,7 +51,8 @@ export interface BriefStructured {
   label: string;
   status: BriefStatus;
   tokens: number;
-  maxTokens: number;
+  /** The effective ceiling, or `null` when the run was unlimited (Q84). */
+  maxTokens: number | null;
   cost: number | null;
   contextPercent: number | null;
   sessionFile: string | null;
@@ -55,6 +61,10 @@ export interface BriefStructured {
   truncated: boolean;
   /** Present for `tasks[]` and `chain[]`: every step's envelope, in input order (Q64). */
   steps?: BriefStructured[];
+  /** Tokens spent above `maxTokens`; 0 when the ceiling held (Q80). */
+  over?: number;
+  /** Why the budget ended the run; `null` when it did not (Q80). */
+  budgetReason?: string | null;
 }
 
 /**
@@ -65,12 +75,14 @@ const stepFields = {
   label: Type.String(),
   status: Type.Union(BRIEF_STATUSES.map((status) => Type.Literal(status))),
   tokens: Type.Number(),
-  maxTokens: Type.Number(),
+  maxTokens: Type.Union([Type.Number(), Type.Null()]),
   cost: Type.Union([Type.Number(), Type.Null()]),
   contextPercent: Type.Union([Type.Number(), Type.Null()]),
   sessionFile: Type.Union([Type.String(), Type.Null()]),
   sessionRemaining: Type.Union([Type.Number(), Type.Null()]),
   truncated: Type.Boolean(),
+  over: Type.Optional(Type.Number()),
+  budgetReason: Type.Optional(Type.Union([Type.String(), Type.Null()])),
 };
 
 const briefStepSchema = Type.Object(stepFields);
@@ -99,7 +111,21 @@ export function envelopeLine(outcome: BriefOutcome): string {
   // `left=` is the session headroom after this run, so the model can decide whether to
   // start more work without a second call (Q71). Omitted when the ceiling is unknown.
   const left = outcome.sessionRemaining === undefined ? "" : ` left=${outcome.sessionRemaining}`;
-  return `[${outcome.label} ${outcome.status} tokens=${outcome.tokens}/${outcome.maxTokens}${left} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
+  // The grace turn can push a run past its ceiling (Q34). Printing the overshoot makes the
+  // soft limit visible instead of looking like a ceiling that was ignored (Q80).
+  const over =
+    outcome.maxTokens !== UNLIMITED && outcome.tokens > outcome.maxTokens
+      ? ` over=+${outcome.tokens - outcome.maxTokens}`
+      : "";
+  return `[${outcome.label} ${outcome.status} ${formatTokens(outcome.tokens, outcome.maxTokens)}${over}${left} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
+}
+
+/**
+ * The second line: why the budget ended the run. Absent when the agent ended it (Q80).
+ * Kept off the envelope line so the positional first line stays stable for parsers.
+ */
+export function budgetLine(outcome: BriefOutcome): string | undefined {
+  return outcome.budgetReason === undefined ? undefined : `[budget] ${outcome.budgetReason}`;
 }
 
 /**
@@ -112,7 +138,8 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
     maxBytes: options.maxBytes ?? DEFAULT_MAX_BYTES,
   };
   const body = truncateHead(outcome.text, limit);
-  const header = envelopeLine(outcome);
+  const budget = budgetLine(outcome);
+  const header = budget === undefined ? envelopeLine(outcome) : `${envelopeLine(outcome)}\n${budget}`;
   const content = body.truncated
     ? `${header}\n${body.content}\n[truncated: ${body.totalLines} lines, ${body.totalBytes} bytes total]`
     : `${header}\n${body.content}`;
@@ -124,12 +151,15 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
       label: outcome.label,
       status: outcome.status,
       tokens: outcome.tokens,
-      maxTokens: outcome.maxTokens,
+      maxTokens: ceilingOrNull(outcome.maxTokens),
       cost: outcome.cost ?? null,
       contextPercent: outcome.contextPercent ?? null,
       sessionFile: outcome.sessionFile ?? null,
       sessionRemaining: outcome.sessionRemaining ?? null,
       truncated: body.truncated,
+      over:
+        outcome.maxTokens === UNLIMITED ? 0 : Math.max(0, outcome.tokens - outcome.maxTokens),
+      budgetReason: outcome.budgetReason ?? null,
     },
   };
 }

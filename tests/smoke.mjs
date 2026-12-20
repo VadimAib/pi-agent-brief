@@ -48,11 +48,13 @@ check("typecheck passes", () => {
 
 // 4. The extension must load in a throwaway Pi session. `-ne` skips extension discovery,
 // so an installed copy of this package cannot conflict with the checkout under test.
-check("pi -ne -e ./index.ts loads (exit 0)", () => {
-  const result = execSync("pi -ne -e ./index.ts", {
+// `npx pi` resolves the local devDependency, so the check also runs in CI where the host
+// CLI is not on PATH.
+check("npx pi -ne -e ./index.ts loads (exit 0)", () => {
+  const result = execSync("npx pi -ne -e ./index.ts", {
     stdio: "pipe",
     encoding: "utf-8",
-    timeout: 30_000,
+    timeout: 60_000,
   });
   if (result.includes("error") || result.includes("Error")) {
     throw new Error(`load output contained an error: ${result.slice(0, 200)}`);

@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, createConversationStore, renderCallText, renderResultText, usageReport, type BriefDetails } from "../src/ui.ts";
+import { agentsListing, buildCatalog, createConversationStore, renderCallText, renderResultText, renderStepEntryText, stepPreview, usageReport, type BriefDetails, type StepEntry } from "../src/ui.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
   return {
@@ -236,5 +236,71 @@ describe("usageReport (Q71)", () => {
     );
     expect(withCeiling).toContain("of $0.5000");
     expect(usageReport({ runs: 0, tokens: 0, cost: 0, byLabel: [] }, session)).not.toContain(" of $");
+  });
+
+  it("says 'no ceiling' when the session is unlimited (Q84)", () => {
+    const text = usageReport(
+      { runs: 0, tokens: 0, cost: 0, byLabel: [] },
+      { tokens: 412_000, maxTokens: Number.POSITIVE_INFINITY, cost: 0.0123 },
+    );
+    expect(text).toContain("session 412000 tokens (no ceiling)");
+  });
+});
+
+describe("per-child display block (Q80)", () => {
+  function entry(extra: Partial<StepEntry> = {}): StepEntry {
+    return {
+      label: "docs-review",
+      status: "ok",
+      tokens: 12_400,
+      maxTokens: 150_000,
+      cost: 0.0123,
+      contextPercent: 8,
+      sessionFile: "/sessions/a.jsonl",
+      sessionRemaining: 588_000,
+      preview: "the digest",
+      previewTruncated: false,
+      ...extra,
+    };
+  }
+
+  it("renders one envelope per child, so four steps are four blocks", () => {
+    const text = renderStepEntryText(entry(), false);
+    expect(text).toBe(
+      "[docs-review ok tokens=12400/150000 left=588000 cost=$0.0123 ctx=8% session=/sessions/a.jsonl]",
+    );
+  });
+
+  it("shows the overshoot and the budget reason", () => {
+    const text = renderStepEntryText(
+      entry({ status: "aborted", tokens: 14_610, maxTokens: 4_000, budgetReason: "still over after the grace turn" }),
+      false,
+    );
+    expect(text).toContain("tokens=14610/4000 over=+10610");
+    expect(text).toContain("[budget] still over after the grace turn");
+  });
+
+  it("keeps the preview out of the collapsed view", () => {
+    expect(renderStepEntryText(entry(), false)).not.toContain("the digest");
+    expect(renderStepEntryText(entry(), true)).toContain("the digest");
+  });
+
+  it("says when the preview was cut and where the full digest lives", () => {
+    const text = renderStepEntryText(entry({ previewTruncated: true }), true);
+    expect(text).toContain("preview truncated");
+    expect(text).toContain("tool result");
+  });
+
+  it("renders an unlimited child without a ceiling (Q84)", () => {
+    const text = renderStepEntryText(entry({ maxTokens: null }), false);
+    expect(text).toContain("tokens=12400 ");
+    expect(text).not.toContain("tokens=12400/");
+    expect(text).not.toContain("over=");
+  });
+
+  it("cuts a long digest to the preview size", () => {
+    const long = "x".repeat(1_500);
+    expect(stepPreview(long)).toEqual({ preview: "x".repeat(1_000), previewTruncated: true });
+    expect(stepPreview("short")).toEqual({ preview: "short", previewTruncated: false });
   });
 });

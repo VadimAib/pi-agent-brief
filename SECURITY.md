@@ -47,6 +47,14 @@ What the extension does **not** do:
   choose tools, permissions and the system prompt. Load them only from repositories you
   trust.
 
+## Cost
+
+There is no default token or USD ceiling (Q84). A run is bounded by what the caller sets,
+by the model's context window, and by the caller's abort. A runaway child can spend real
+money before it finishes. Set `maxTokens`/`maxCostUsd` on the call or a step, or
+`--brief-max-tokens`/`--brief-max-cost-usd` for the session, when that matters. The abort
+path (Esc) stops the child and preserves its session file for `resume`.
+
 ## Trust boundary
 
 The parent's `--tools` list and the agent's `permissions` are a filter, not a jail. A
@@ -56,6 +64,12 @@ inherits the user's full filesystem access.
 
 `resume` reopens a session file: the rules are re-applied for the new agent, but the
 restored conversation may contain results produced under a different agent's rules.
+
+The live view (`/brief-live`) lets the human send a message to a running child (`steer`,
+`follow up`) and pull its digest into the main session. It does not bypass the child's
+permission rules: a message is a prompt, and every tool the child then calls is still
+checked by the same `tool_call` hook. It also cannot make the child do anything the rules
+deny.
 
 ## Known dependency findings
 

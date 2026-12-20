@@ -10,9 +10,13 @@ import {
   DEFAULT_SESSION_BUDGET,
   MAX_COST_FLAG,
   MAX_TOKENS_FLAG,
+  UNLIMITED,
+  addUsage,
   checkSessionBudget,
+  ceilingOrNull,
   emptyBudget,
   formatCost,
+  formatTokens,
   parseBudgetState,
   recordUsage,
   resolveBudget,
@@ -23,6 +27,7 @@ import {
   type BudgetState,
   type TurnResult,
   type UsageLike,
+  type UsageTotals,
 } from "../src/budget.ts";
 
 function usage(input: number, output: number, cost?: number, billed = true): UsageLike {
@@ -41,6 +46,58 @@ function run(turns: UsageLike[], limits: BudgetScope, from: BudgetState = emptyB
   }
   return last;
 }
+
+/** A full host-shaped usage record, for `addUsage` (Q85). */
+function totals(input: number, output: number, cost: number, billed = true): UsageTotals {
+  return {
+    input,
+    output,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: input + output,
+    cost: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: cost,
+      ...(billed ? { totalFromProvider: true } : {}),
+    },
+  };
+}
+
+describe("addUsage (Q85)", () => {
+  it("sums the components and the total", () => {
+    const sum = addUsage(totals(10, 5, 0.01), totals(20, 7, 0.02));
+    expect(sum.input).toBe(30);
+    expect(sum.output).toBe(12);
+    expect(sum.totalTokens).toBe(42);
+    expect(sum.cost.total).toBeCloseTo(0.03);
+  });
+
+  it("keeps a total billed only when both turns are billed", () => {
+    expect(addUsage(totals(1, 1, 0.01, true), totals(1, 1, 0.01, true)).cost.totalFromProvider).toBe(true);
+    expect(
+      addUsage(totals(1, 1, 0.01, true), totals(1, 1, 0.01, false)).cost.totalFromProvider,
+    ).toBeUndefined();
+  });
+
+  it("returns the second record when the first is absent", () => {
+    const one = totals(1, 1, 0.01);
+    expect(addUsage(undefined, one)).toBe(one);
+  });
+
+  it("treats a missing cost object as zero", () => {
+    const noCost = {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+    } as UsageTotals;
+    expect(addUsage(noCost, totals(1, 1, 0.01)).cost.total).toBeCloseTo(0.01);
+  });
+});
 
 describe("usageTokens", () => {
   it("prefers the host's totalTokens", () => {
@@ -85,11 +142,30 @@ describe("resolveBudget", () => {
     expect("maxCostUsd" in resolveBudget({ maxTokens: 100 })).toBe(false);
   });
 
-  it("carries the documented defaults", () => {
-    expect(DEFAULT_CALL_BUDGET.maxTokens).toBe(150_000);
-    expect(DEFAULT_SESSION_BUDGET.maxTokens).toBe(1_000_000);
+  it("carries the documented defaults: no ceiling (Q84)", () => {
+    expect(DEFAULT_CALL_BUDGET.maxTokens).toBe(UNLIMITED);
+    expect(DEFAULT_SESSION_BUDGET.maxTokens).toBe(UNLIMITED);
     expect(DEFAULT_CALL_BUDGET.maxCostUsd).toBeUndefined();
     expect(DEFAULT_SESSION_BUDGET.maxCostUsd).toBeUndefined();
+  });
+});
+
+describe("unlimited (Q84)", () => {
+  it("formatTokens omits the ceiling when there is none", () => {
+    expect(formatTokens(12_400, UNLIMITED)).toBe("tokens=12400");
+    expect(formatTokens(12_400, 150_000)).toBe("tokens=12400/150000");
+  });
+
+  it("ceilingOrNull converts Infinity to null, because Infinity is not JSON", () => {
+    expect(ceilingOrNull(UNLIMITED)).toBeNull();
+    expect(ceilingOrNull(150_000)).toBe(150_000);
+  });
+
+  it("recordUsage never wraps up or aborts without a ceiling", () => {
+    const result = run([usage(10_000_000, 10_000_000)], { maxTokens: UNLIMITED });
+    expect(result.verdict).toBe("ok");
+    expect(result.state.overSinceTurn).toBeUndefined();
+    expect(result.reason).toBeUndefined();
   });
 });
 
@@ -206,12 +282,18 @@ describe("checkSessionBudget", () => {
   });
 
   it("refuses with the exact figure and the flag name", () => {
-    const state = run([usage(600_000, 500_000)], DEFAULT_SESSION_BUDGET).state;
-    const verdict = checkSessionBudget(state, DEFAULT_SESSION_BUDGET);
+    const limits: BudgetScope = { maxTokens: 1_000_000 };
+    const state = run([usage(600_000, 500_000)], limits).state;
+    const verdict = checkSessionBudget(state, limits);
     expect(verdict.allowed).toBe(false);
     expect(verdict.reason).toBe(
       `session budget exhausted: 1100000 tokens > 1000000 (${MAX_TOKENS_FLAG}); refusing to start`,
     );
+  });
+
+  it("never refuses when the session is unlimited (Q84)", () => {
+    const state = run([usage(10_000_000, 10_000_000)], DEFAULT_SESSION_BUDGET).state;
+    expect(checkSessionBudget(state, DEFAULT_SESSION_BUDGET).allowed).toBe(true);
   });
 
   it("refuses on the cost ceiling too", () => {
@@ -224,8 +306,9 @@ describe("checkSessionBudget", () => {
   });
 
   it("allows exactly at the ceiling, because the ceiling is inclusive", () => {
-    const state = run([usage(500_000, 500_000)], DEFAULT_SESSION_BUDGET).state;
-    expect(checkSessionBudget(state, DEFAULT_SESSION_BUDGET).allowed).toBe(true);
+    const limits: BudgetScope = { maxTokens: 1_000_000 };
+    const state = run([usage(500_000, 500_000)], limits).state;
+    expect(checkSessionBudget(state, limits).allowed).toBe(true);
   });
 });
 

@@ -7,8 +7,12 @@
  *
  * Model (`README.md` "Budget model"):
  *
- *   - Tokens are always enforced. USD is enforced only when a ceiling is set *and* the
- *     cost is known (Q33: `cost.total` can be zero, which makes a USD ceiling fictional).
+ *   - **There is no default ceiling.** A run is bounded by what the caller sets, by the
+ *     model's context window, and by the caller's abort. `maxTokens`/`maxCostUsd` are
+ *     opt-in; `Infinity` is the internal spelling of "no ceiling" (Q84).
+ *   - Tokens are enforced when a ceiling is set. USD is enforced only when a ceiling is set
+ *     *and* the cost is known (Q33: `cost.total` can be zero, which makes a USD ceiling
+ *     fictional).
  *   - Three levels, precedence call > agent `.md` > global constant (Q35).
  *   - The ceiling is inclusive: `tokens > maxTokens` fires, `tokens === maxTokens` does not.
  *   - One ceiling, one grace turn. The turn that crosses it returns `wrap-up`; the next
@@ -17,7 +21,7 @@
  *   - A session that is already over its ceiling refuses to start, naming the figure and
  *     the flag (Q37: no override parameter, or the model raises its own ceiling).
  *
- * Two failure modes are closed here because both would silently disable the ceiling:
+ * Two failure modes are closed here because both would silently disable a ceiling:
  * a non-finite count (`NaN > maxTokens` is `false`) is clamped to 0, and a cost that
  * cannot be computed makes the accumulated cost `undefined` rather than a partial sum.
  */
@@ -47,8 +51,15 @@ export interface BudgetScope {
   maxCostUsd?: number;
 }
 
-export const DEFAULT_CALL_MAX_TOKENS = 150_000;
-export const DEFAULT_SESSION_MAX_TOKENS = 1_000_000;
+export const DEFAULT_CALL_MAX_TOKENS = Number.POSITIVE_INFINITY;
+export const DEFAULT_SESSION_MAX_TOKENS = Number.POSITIVE_INFINITY;
+
+/**
+ * The internal spelling of "no ceiling". `Infinity` is a number, so every comparison and
+ * `Math.min` in this module keeps working without a second code path (Q84). It never
+ * reaches JSON: `formatResult` and the display entries convert it to `null`.
+ */
+export const UNLIMITED = Number.POSITIVE_INFINITY;
 
 /**
  * The measured fixed cost of one child: prompt, tool declarations and the first turn
@@ -125,6 +136,67 @@ function usageCost(usage: UsageLike): { total: number; billed: boolean } | undef
 }
 
 /**
+ * The host's `Usage`, structurally. `cost` carries the per-component breakdown the host
+ * reports; `addUsage` sums it so the parent can record the child's spend with
+ * `pi.appendUsage` (Q85). The optional `reasoning`/`imageOutput`/`cacheWrite1h` fields are
+ * subsets and are not needed for a total, so they are not modelled here.
+ */
+export interface UsageTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  totalTokens: number;
+  cost: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    total: number;
+    totalFromProvider?: boolean;
+  };
+}
+
+/** A missing cost object or component counts as 0, so a provider that reports only a total still sums. */
+function costOf(usage: UsageTotals): UsageTotals["cost"] {
+  const cost = usage.cost ?? ({} as UsageTotals["cost"]);
+  return {
+    input: count(cost.input),
+    output: count(cost.output),
+    cacheRead: count(cost.cacheRead),
+    cacheWrite: count(cost.cacheWrite),
+    total: count(cost.total),
+    ...(cost.totalFromProvider === undefined ? {} : { totalFromProvider: cost.totalFromProvider }),
+  };
+}
+
+/**
+ * Sum two usage records. A total stays billed only when both turns are billed; one estimate
+ * makes the sum an estimate, which is the honest basis for a USD figure (Q44).
+ */
+export function addUsage(a: UsageTotals | undefined, b: UsageTotals): UsageTotals {
+  if (a === undefined) return b;
+  const left = costOf(a);
+  const right = costOf(b);
+  const billed = left.totalFromProvider === true && right.totalFromProvider === true;
+  return {
+    input: count(a.input) + count(b.input),
+    output: count(a.output) + count(b.output),
+    cacheRead: count(a.cacheRead) + count(b.cacheRead),
+    cacheWrite: count(a.cacheWrite) + count(b.cacheWrite),
+    totalTokens: count(a.totalTokens) + count(b.totalTokens),
+    cost: {
+      input: left.input + right.input,
+      output: left.output + right.output,
+      cacheRead: left.cacheRead + right.cacheRead,
+      cacheWrite: left.cacheWrite + right.cacheWrite,
+      total: left.total + right.total,
+      ...(billed ? { totalFromProvider: true } : {}),
+    },
+  };
+}
+
+/**
  * Resolve one scope from its layers. Precedence is per field, so a call that sets only
  * `maxTokens` still inherits the agent's `maxCostUsd`.
  */
@@ -136,6 +208,16 @@ export function resolveBudget(
   const maxTokens = call?.maxTokens ?? agent?.maxTokens ?? global.maxTokens;
   const maxCostUsd = call?.maxCostUsd ?? agent?.maxCostUsd ?? global.maxCostUsd;
   return maxCostUsd === undefined ? { maxTokens } : { maxTokens, maxCostUsd };
+}
+
+/** `tokens=12400` when unlimited, `tokens=12400/150000` when a ceiling is set (Q84). */
+export function formatTokens(tokens: number, maxTokens: number): string {
+  return maxTokens === UNLIMITED ? `tokens=${tokens}` : `tokens=${tokens}/${maxTokens}`;
+}
+
+/** JSON-safe ceiling: `null` when unlimited, because `Infinity` is not JSON (Q84). */
+export function ceilingOrNull(maxTokens: number): number | null {
+  return maxTokens === UNLIMITED ? null : maxTokens;
 }
 
 /** `$0.0123`, or `unavailable` when the provider gave no usable figure. */

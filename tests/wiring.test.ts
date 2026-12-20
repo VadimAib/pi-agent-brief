@@ -24,21 +24,25 @@ import { RULES_ENV, writeRulesFile } from "../src/runner.ts";
 
 type Handler = (...args: any[]) => any;
 
-function makeApi(): { api: any; handlers: Record<string, Handler[]> } {
+function makeApi(): { api: any; handlers: Record<string, Handler[]>; commands: Record<string, Handler> } {
   const handlers: Record<string, Handler[]> = {};
+  const commands: Record<string, Handler> = {};
   const api = {
     on: vi.fn((event: string, handler: Handler) => {
       (handlers[event] ??= []).push(handler);
       return () => {};
     }),
     registerTool: vi.fn(),
-    registerCommand: vi.fn(),
+    registerCommand: vi.fn((name: string, options: { handler: Handler }) => {
+      commands[name] = options.handler;
+    }),
+    registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
     getFlag: vi.fn(() => undefined),
     events: { on: vi.fn(), emit: vi.fn() },
     ui: { notify: vi.fn() },
   };
-  return { api, handlers };
+  return { api, handlers, commands };
 }
 
 const cleanups: Array<() => void> = [];
@@ -56,6 +60,44 @@ function childContext() {
     sessionManager: { getBranch: () => [] },
   };
 }
+
+describe("per-child display block (Q80)", () => {
+  it("registers the brief-step entry renderer", () => {
+    const { api } = makeApi();
+    briefExtension(api);
+    expect(api.registerEntryRenderer).toHaveBeenCalledWith("brief-step", expect.any(Function));
+  });
+});
+
+describe("/brief-live (Q82)", () => {
+  it("says so when no child is running, instead of opening an empty selector", async () => {
+    const { api, commands } = makeApi();
+    briefExtension(api);
+    const notify = vi.fn();
+
+    await commands["brief-live"]!("", { ui: { notify }, mode: "tui", hasUI: true });
+
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining("No brief children are running"),
+      "info",
+    );
+  });
+});
+
+describe("/brief-cancel (Q85)", () => {
+  it("says so when no background job is running", async () => {
+    const { api, commands } = makeApi();
+    briefExtension(api);
+    const notify = vi.fn();
+
+    await commands["brief-cancel"]!("", { ui: { notify }, mode: "tui", hasUI: true });
+
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining("no background jobs are running"),
+      "info",
+    );
+  });
+});
 
 describe("resources_discover (Q51)", () => {
   it("hands the package's prompt and skill directories to the host", async () => {
