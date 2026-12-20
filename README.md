@@ -131,9 +131,11 @@ agent({
   session, and steps after it start fresh. `resumedStepIndex` without `resume` is a load
   error, and an index outside the step range is rejected. The session budget stays shared,
   so a resume cannot bypass the ceiling; the step's own budget is new.
-- `background: true` runs the call in the background: `agent` returns a `jobId` immediately
-  without waiting, and `agent-result` collects the digest when ready. Use it for long
-  exploration or review work that should not block the parent turn. While the job runs,
+- `background` runs the call in the background: `agent` returns a `jobId` immediately
+  without waiting, and `agent-result` collects the digest when ready. Background mode is the
+  default (Q103): the main session never waits for sub-agents. Pass `background: false` for
+  synchronous execution, when you need the full envelope before the call returns. Use it for
+  long exploration or review work that should not block the parent turn. While the job runs,
   `agent-result` reports `status: "running"`; when finished it returns the full digest
   envelope. A failed job reports its error. `agent-result({ jobId, cancel: true })` stops a
   running job: its children are aborted, and the job is reported as `cancelled` instead of
@@ -190,8 +192,8 @@ from the moment it starts, so four children are four rows, not one line:
 
 ```
 agent · session 14000 tokens
-▸ survey (scout) · 12s
-▸ review (reviewer) · 8s
+▸ survey (scout) · 12s · 0 tokens
+▸ review (reviewer) · 8s · 0 tokens
 ✓ inventory (scout) · 3400 tokens
 ```
 

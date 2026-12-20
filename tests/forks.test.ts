@@ -126,7 +126,7 @@ describe("F25 — is there a progress channel? (implemented, Q63)", () => {
     mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
     const onUpdate = vi.fn();
 
-    await tool().execute("call-1", { tasks: [{ task: "a" }, { task: "b" }] }, undefined, onUpdate, ctx);
+    await tool().execute("call-1", { tasks: [{ task: "a" }, { task: "b" }], background: false }, undefined, onUpdate, ctx);
 
     expect(onUpdate).toHaveBeenCalledTimes(2);
     // The first update carries one step, the second carries both.
@@ -143,7 +143,7 @@ describe("Q80 — one display block per child", () => {
 
     await made.tool().execute(
       "call-1",
-      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }], background: false },
       undefined,
       undefined,
       ctx,
@@ -163,7 +163,7 @@ describe("Q80 — one display block per child", () => {
     const made = await setup();
     mocks.runChild.mockImplementation(async () => outcome("x".repeat(5_000)));
 
-    await made.tool().execute("call-1", { task: "one" }, undefined, undefined, ctx);
+    await made.tool().execute("call-1", { task: "one", background: false }, undefined, undefined, ctx);
 
     const [, data] = made.api.appendEntry.mock.calls.find(
       ([type]: [string]) => type === "agent-step",
@@ -180,7 +180,7 @@ describe("F31 — what shape does a multi-step result have? (implemented, Q64)",
 
     const result = await tool().execute(
       "call-1",
-      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }], background: false },
       undefined,
       undefined,
       ctx,
@@ -199,7 +199,7 @@ describe("F31 — what shape does a multi-step result have? (implemented, Q64)",
     const { tool } = await setup();
     mocks.runChild.mockImplementation(async () => outcome("done"));
 
-    const result = await tool().execute("call-1", { task: "one" }, undefined, undefined, ctx);
+    const result = await tool().execute("call-1", { task: "one", background: false }, undefined, undefined, ctx);
 
     expect(result.structuredContent.steps).toBeUndefined();
   });
@@ -216,7 +216,7 @@ describe("STATE — a misspelled skill name", () => {
 
     const result = await tool().execute(
       "call-1",
-      { task: "do it", skills: ["review-checklst"] },
+      { task: "do it", skills: ["review-checklst"], background: false },
       undefined,
       undefined,
       ctx,
@@ -254,7 +254,7 @@ describe("Q87 — the live step widget", () => {
 
     await made.tool().execute(
       "call-1",
-      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }], background: false },
       undefined,
       undefined,
       uiCtx,
@@ -287,7 +287,7 @@ describe("Q85 — the parent counts the child's spend and can cancel a job", () 
 
     await made.tool().execute(
       "call-1",
-      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }], background: false },
       undefined,
       undefined,
       ctx,
@@ -315,7 +315,7 @@ describe("Q85 — the parent counts the child's spend and can cancel a job", () 
 
     await made.tool().execute(
       "call-1",
-      { model: "call/model", tasks: [{ task: "a", label: "first", model: "step/model" }] },
+      { model: "call/model", tasks: [{ task: "a", label: "first", model: "step/model" }], background: false },
       undefined,
       undefined,
       ctx,
@@ -371,7 +371,7 @@ describe("Q85 — the parent counts the child's spend and can cancel a job", () 
 
     await made.tool().execute(
       "call-1",
-      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }], background: false },
       undefined,
       undefined,
       ctx,
@@ -503,6 +503,35 @@ describe("F30 — background mode", () => {
     expect(refused.isError).toBe(true);
     expect(refused.content[0].text).toContain("is not running (completed)");
   });
+
+  it("background tasks[] returns jobId immediately and does not block", async () => {
+    const { tool } = await setup();
+    mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
+
+    const result = await tool().execute(
+      "call-1",
+      { tasks: [{ task: "a" }, { task: "b" }], background: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      jobId: expect.any(String),
+      status: "accepted",
+    });
+    const jobId = result.structuredContent!.jobId;
+
+    // Даём background-промису время на выполнение.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const resultTool = tool("agent-result");
+    const collected = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
+    expect(collected.isError).toBeUndefined();
+    expect(collected.content[0].text).toContain("worker");
+    expect(collected.content[0].text).toContain("done worker");
+  });
 });
 
 describe("F4 / F6 / F9 — features the source does not contain", () => {
@@ -546,7 +575,7 @@ describe("F25 — progress must not fail the run", () => {
       throw new Error("render failed");
     });
 
-    const result = await tool().execute("call-1", { tasks: [{ task: "a" }] }, undefined, onUpdate, ctx);
+    const result = await tool().execute("call-1", { tasks: [{ task: "a" }], background: false }, undefined, onUpdate, ctx);
 
     expect(result.structuredContent.label).toBe("worker-1");
     expect(result.isError).toBeUndefined();
@@ -560,7 +589,7 @@ describe("F31 — chain[] carries steps too", () => {
 
     const result = await tool().execute(
       "call-1",
-      { chain: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      { chain: [{ task: "a", label: "first" }, { task: "b", label: "second" }], background: false },
       undefined,
       undefined,
       ctx,
@@ -610,6 +639,7 @@ describe("F36 — per-step model selection (implemented, Q95)", () => {
           { task: "a", label: "first", model: "step/model" },
           { task: "b", label: "second" },
         ],
+        background: false,
       },
       undefined,
       undefined,
@@ -625,7 +655,7 @@ describe("F36 — per-step model selection (implemented, Q95)", () => {
     const made = await setup();
     mocks.runChild.mockImplementation(async () => outcome("done"));
 
-    await made.tool().execute("call-1", { task: "one" }, undefined, undefined, ctx);
+    await made.tool().execute("call-1", { task: "one", background: false }, undefined, undefined, ctx);
 
     expect((mocks.createClient.mock.calls[0] as unknown[])[4]).toBeUndefined();
   });

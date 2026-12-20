@@ -267,6 +267,10 @@ export default function agentExtension(pi: ExtensionAPI): void {
   pi.registerCommand("agents", {
     description: "List the agents available to the agent tool",
     handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        ctx.ui.notify("agent: /agents needs an interactive UI", "warning");
+        return;
+      }
       ctx.ui.notify(agentsListing(agents), "info");
     },
   });
@@ -318,7 +322,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
   let stepTicker: ReturnType<typeof setInterval> | undefined;
 
   function onStepStart(label: string, agent: string): void {
-    activeSteps.set(label, { label, agent, status: "running", startedAt: Date.now() });
+    activeSteps.set(label, { label, agent, status: "running", startedAt: Date.now(), tokens: 0 });
   }
 
   function onStepEnd(
@@ -380,7 +384,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
     const rows = [`agent · ${session}`];
     for (const step of steps.filter((entry) => entry.status === "running")) {
       const seconds = Math.max(0, Math.floor((Date.now() - step.startedAt) / 1000));
-      rows.push(`▸ ${step.label} (${step.agent}) · ${seconds}s`);
+      const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
+      rows.push(`▸ ${step.label} (${step.agent}) · ${seconds}s${tokens}`);
     }
     for (const step of steps.filter((entry) => entry.status === "done")) {
       const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
@@ -603,7 +608,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
       ),
       background: Type.Optional(
         Type.Boolean({
-          description: "Run in the background: returns a jobId immediately; use agent-result to collect the digest.",
+          description:
+            "Run in the background: returns a jobId immediately; use agent-result to collect the digest. Defaults to true — the main session never waits for sub-agents. Pass background: false for synchronous execution.",
         }),
       ),
     }),
@@ -692,9 +698,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
         };
       }
 
-      // Background mode: start the execution as an unawaited promise and return a jobId
-      // immediately. The caller collects the digest later with agent-result (Q69).
-      if (params.background === true) {
+      // Background mode is the default: the main session never waits for sub-agents.
+      // Pass background: false for synchronous execution (Q103).
+      if (params.background !== false) {
         const jobId = generateJobId();
         const jobSteps: BriefOutcome[] = [];
         if (jobs.size >= MAX_JOBS) {

@@ -43,7 +43,11 @@ Post-1.0.0 fixes from the full re-check of the declared surface.
   (`step > call > agent > global`, symmetric with `model` per Q95). The session ceiling
   (`--agent-max-tokens` / `--agent-max-cost-usd`) remains the total; every child's
   effective ceiling is clamped to the session remainder, so a child can only tighten, never
-  exceed it. Pinned by `tests/fork-q102.test.ts`.
+  exceed it. Pinned by `tests/fork-q102.test.ts.`
+- **Background mode is the default (Q103)**: `agent()` returns a `jobId` immediately and
+  does not block the main session. Pass `background: false` for synchronous execution. All
+  existing synchronous tests now pass `background: false` explicitly. The schema description
+  was updated accordingly.
 
 ## [1.0.0] — 2026-12-20
 
