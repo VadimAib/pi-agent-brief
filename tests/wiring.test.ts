@@ -69,21 +69,6 @@ describe("per-child display block (Q80)", () => {
   });
 });
 
-describe("/brief-live (Q82)", () => {
-  it("says so when no child is running, instead of opening an empty selector", async () => {
-    const { api, commands } = makeApi();
-    briefExtension(api);
-    const notify = vi.fn();
-
-    await commands["brief-live"]!("", { ui: { notify }, mode: "tui", hasUI: true });
-
-    expect(notify).toHaveBeenCalledWith(
-      expect.stringContaining("No brief children are running"),
-      "info",
-    );
-  });
-});
-
 describe("/brief-cancel (Q85)", () => {
   it("says so when no background job is running", async () => {
     const { api, commands } = makeApi();

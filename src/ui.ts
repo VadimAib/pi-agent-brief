@@ -10,7 +10,6 @@ import type { CustomEntry, EntryRenderOptions, Theme } from "@earendil-works/pi-
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentConfig } from "./agents.ts";
 import { UNLIMITED, formatCost, formatTokens } from "./budget.ts";
-import type { RunSummary } from "./records.ts";
 import type { BriefStatus, BriefStructured } from "./result.ts";
 
 /** What the tool result carries in `details`, so the renderer needs no second lookup. */
@@ -259,44 +258,4 @@ export function renderResult(details: BriefDetails, expanded: boolean, _theme: T
   return new Text(renderResultText(details, expanded), 1, 0);
 }
 
-/** The session side of the usage report: what the budget accumulator knows. */
-export interface UsageSession {
-  tokens: number;
-  maxTokens: number;
-  cost: number | undefined;
-  maxCostUsd?: number;
-}
 
-/**
- * The `/brief-usage` report (Q71). Two questions, one screen: how much is left, and where
- * the spend went. Deliberately no averages — over two or three runs they mislead.
- */
-export function usageReport(summary: RunSummary, session: UsageSession): string {
-  const unlimited = session.maxTokens === UNLIMITED;
-  const left = unlimited ? "no ceiling" : `${Math.max(0, session.maxTokens - session.tokens)} left`;
-  const ceiling =
-    session.maxCostUsd === undefined
-      ? ""
-      : ` of ${formatCost(session.maxCostUsd)}`;
-  const lines = [
-    `brief usage — session ${session.tokens}${unlimited ? "" : `/${session.maxTokens}`} tokens (${left}), cost ${formatCost(session.cost)}${ceiling}`,
-  ];
-
-  if (summary.runs === 0) {
-    lines.push("  no runs recorded in this session");
-    return lines.join("\n");
-  }
-
-  const width = Math.max(5, ...summary.byLabel.map((entry) => entry.label.length));
-  lines.push(`  ${"label".padEnd(width)}  runs   tokens      cost  last`);
-  for (const entry of summary.byLabel) {
-    const when = entry.lastAt === 0 ? "-" : new Date(entry.lastAt).toISOString().slice(0, 16).replace("T", " ");
-    lines.push(
-      `  ${entry.label.padEnd(width)}  ${String(entry.runs).padStart(4)}  ${String(entry.tokens).padStart(7)}  ${formatCost(entry.cost).padStart(9)}  ${entry.lastStatus} ${when}`,
-    );
-  }
-  lines.push(
-    `  ${"total".padEnd(width)}  ${String(summary.runs).padStart(4)}  ${String(summary.tokens).padStart(7)}  ${formatCost(summary.cost).padStart(9)}`,
-  );
-  return lines.join("\n");
-}

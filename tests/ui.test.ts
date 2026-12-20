@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, createConversationStore, renderCallText, renderResultText, renderStepEntryText, stepPreview, usageReport, type BriefDetails, type StepEntry } from "../src/ui.ts";
+import { agentsListing, buildCatalog, createConversationStore, renderCallText, renderResultText, renderStepEntryText, stepPreview, type BriefDetails, type StepEntry } from "../src/ui.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
   return {
@@ -199,51 +199,6 @@ describe("createConversationStore", () => {
 describe("renderCallText: empty tasks", () => {
   it("does not leave a dangling colon", () => {
     expect(renderCallText({ tasks: [] })).toBe("brief tasks 0");
-  });
-});
-
-describe("usageReport (Q71)", () => {
-  const session = { tokens: 412_000, maxTokens: 1_000_000, cost: 0.0123 };
-
-  it("names the headroom and the per-label spend", () => {
-    const text = usageReport(
-      {
-        runs: 2,
-        tokens: 350,
-        cost: 0.035,
-        byLabel: [
-          { label: "scout", runs: 2, tokens: 300, cost: 0.03, lastStatus: "ok", lastAt: 0 },
-          { label: "worker", runs: 1, tokens: 50, cost: 0.005, lastStatus: "timeout", lastAt: 0 },
-        ],
-      },
-      session,
-    );
-    expect(text).toContain("session 412000/1000000 tokens (588000 left)");
-    expect(text).toContain("scout");
-    expect(text).toContain("timeout");
-    expect(text).toContain("total");
-  });
-
-  it("says so when nothing ran", () => {
-    const text = usageReport({ runs: 0, tokens: 0, cost: 0, byLabel: [] }, session);
-    expect(text).toContain("no runs recorded");
-  });
-
-  it("shows the USD ceiling only when one is set", () => {
-    const withCeiling = usageReport(
-      { runs: 0, tokens: 0, cost: 0, byLabel: [] },
-      { ...session, maxCostUsd: 0.5 },
-    );
-    expect(withCeiling).toContain("of $0.5000");
-    expect(usageReport({ runs: 0, tokens: 0, cost: 0, byLabel: [] }, session)).not.toContain(" of $");
-  });
-
-  it("says 'no ceiling' when the session is unlimited (Q84)", () => {
-    const text = usageReport(
-      { runs: 0, tokens: 0, cost: 0, byLabel: [] },
-      { tokens: 412_000, maxTokens: Number.POSITIVE_INFINITY, cost: 0.0123 },
-    );
-    expect(text).toContain("session 412000 tokens (no ceiling)");
   });
 });
 

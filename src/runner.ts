@@ -151,14 +151,10 @@ export interface ChildClient {
   onEvent(listener: (event: unknown) => void): () => void;
   getStderr(): string;
   prompt(message: string): Promise<unknown>;
-  /** Interrupt after the current tool calls (Q82). */
-  steer(message: string): Promise<unknown>;
   followUp(message: string): Promise<unknown>;
   abort(): Promise<void>;
   waitForIdle(timeout?: number): Promise<void>;
   getSessionStats(): Promise<ChildStats>;
-  /** The child's messages, for the live view (Q82). */
-  getMessages(): Promise<unknown[]>;
   getLastAssistantText(): Promise<string | null>;
   /** Reopen a saved session, so a run that hit a ceiling can continue (Q65). */
   switchSession(path: string): Promise<unknown>;
@@ -459,6 +455,8 @@ export interface RunOutcome {
   stderr: string;
   /** Set when the budget, not the agent, ended the run. */
   budgetReason?: string;
+  /** Set when the caller aborted the run. */
+  stopReason?: string;
   /**
    * The child's accumulated usage, so the parent can add it to its own totals with
    * `pi.appendUsage` (Q85). Absent when the child reported no `message_end`.
@@ -597,6 +595,7 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     stderr,
   };
   if (budgetReason !== undefined) outcome.budgetReason = budgetReason;
+  if (cancelled) outcome.stopReason = "stopped by the caller";
   if (childUsage !== undefined) outcome.usage = childUsage;
   return outcome;
 }

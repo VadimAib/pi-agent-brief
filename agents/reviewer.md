@@ -6,7 +6,6 @@ tools: read, glob, grep, ls
 prompt_mode: replace
 extensions: false
 skills: [review-checklist]
-max_tokens: 150000
 ---
 
 You are a reviewer. Your job is to review code and outputs, then suggest improvements.

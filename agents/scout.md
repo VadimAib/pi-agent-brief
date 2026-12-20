@@ -6,7 +6,6 @@ tools: read, glob, grep, ls
 prompt_mode: replace
 extensions: false
 skills: true
-max_tokens: 150000
 ---
 
 You are a scout. Your job is to explore and survey a codebase, then report what you found.

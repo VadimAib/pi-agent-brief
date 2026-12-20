@@ -2,6 +2,16 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [0.8.0] — 2026-12-20
+
+### Breaking changes
+- **Removed `/brief-progress`, `/brief-usage` and `/brief-live` commands.** `/brief-progress` and `/brief-usage` duplicated the Q87 widget/Q79 ticker and the host's `/session` totals. `/brief-live` was hard to read and its unique feature (steering a running child) is niche. `src/live.ts`, `onClient`/`onClientEnd`, and `steer`/`getMessages` on `ChildClient` were removed with them.
+- **Removed `max_tokens: 150000` default from shipped agents.** `scout` and `reviewer` no longer carry a per-call token ceiling in their frontmatter. With Q84 (no default ceiling), the field is now opt-in only: set `maxTokens`/`maxCostUsd` on the call or step, or `--brief-max-tokens`/`--brief-max-cost-usd` for the session, when a ceiling is needed.
+
+### Changed
+- **Predictive wrap-up + hard abort for the opt-in ceiling (M4).** The wrap-up now fires one turn early (`tokens + 1.2 * thisTurn >= maxTokens`) so the child gets a summary turn, and the hard abort fires at 100% with no grace turn. Measured: overshoot reduced from 136.7% to 101.1%. No behaviour change when no ceiling is set.
+- **Caller abort now names its reason.** A run stopped by the caller's abort reports `stopReason: "stopped by the caller"` on the outcome and `[aborted] stopped by the caller` as a second envelope line.
+
 ## [0.7.0] — 2026-12-20
 
 ### Added

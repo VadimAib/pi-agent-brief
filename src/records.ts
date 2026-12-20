@@ -58,10 +58,6 @@ export function appendChildUsage(
   sink.appendUsage(record);
 }
 
-export function appendRun(sink: RecordSink, record: RunRecord): void {
-  sink.appendEntry(RUN_RECORD, record);
-}
-
 export function appendBudget(sink: RecordSink, state: BudgetState): void {
   sink.appendEntry(BUDGET_RECORD, serializeBudget(state));
 }
@@ -88,93 +84,8 @@ export function restoreBudget(
   return parseBudgetState(last);
 }
 
-/** The run records on the branch, oldest first. Used by the `/agents` listing. */
-export function readRunRecords(entries: readonly CustomEntryLike[]): RunRecord[] {
-  const records: RunRecord[] = [];
-  for (const entry of entries) {
-    if (entry.type !== "custom" || entry.customType !== RUN_RECORD) continue;
-    const data = entry.data;
-    if (typeof data !== "object" || data === null) continue;
-    const record = data as Partial<RunRecord>;
-    if (typeof record.label !== "string" || typeof record.status !== "string") continue;
-    if (typeof record.tokens !== "number") continue;
-    records.push({
-      label: record.label,
-      status: record.status,
-      tokens: record.tokens,
-      ...(typeof record.cost === "number" ? { cost: record.cost } : {}),
-      ...(typeof record.sessionFile === "string" ? { sessionFile: record.sessionFile } : {}),
-      at: typeof record.at === "number" ? record.at : 0,
-    });
-  }
-  return records;
-}
-
 /** Re-exported so callers do not have to reach into `budget.ts` for the accumulator type. */
 export type { BudgetState, UsageLike };
-
-/** One label's share of the session spend, aggregated from the durable run records. */
-export interface LabelSummary {
-  label: string;
-  runs: number;
-  tokens: number;
-  /** `undefined` when any run under this label reported no usable cost. */
-  cost: number | undefined;
-  lastStatus: string;
-  lastAt: number;
-}
-
-/** The whole session's spend, aggregated from the durable run records (Q71). */
-export interface RunSummary {
-  runs: number;
-  tokens: number;
-  /** `undefined` when any run reported no usable cost: a partial total is not a total. */
-  cost: number | undefined;
-  byLabel: LabelSummary[];
-}
-
-/**
- * Aggregate run records per label. Pure: no clock, no I/O. A single run without a cost
- * figure makes the label's total `undefined` and the session total with it, matching the
- * budget accumulator's rule (Q33/Q44): a total you cannot compute is not a total.
- */
-export function summarizeRuns(records: readonly RunRecord[]): RunSummary {
-  const labels = new Map<string, LabelSummary>();
-  let tokens = 0;
-  let cost: number | undefined = 0;
-
-  for (const record of records) {
-    tokens += record.tokens;
-    cost = cost === undefined || record.cost === undefined ? undefined : cost + record.cost;
-
-    const existing = labels.get(record.label);
-    if (existing === undefined) {
-      labels.set(record.label, {
-        label: record.label,
-        runs: 1,
-        tokens: record.tokens,
-        cost: record.cost,
-        lastStatus: record.status,
-        lastAt: record.at,
-      });
-      continue;
-    }
-    existing.runs += 1;
-    existing.tokens += record.tokens;
-    existing.cost = existing.cost === undefined || record.cost === undefined ? undefined : existing.cost + record.cost;
-    if (record.at >= existing.lastAt) {
-      existing.lastStatus = record.status;
-      existing.lastAt = record.at;
-    }
-  }
-
-  return {
-    runs: records.length,
-    tokens,
-    cost,
-    byLabel: [...labels.values()].sort((a, b) => a.label.localeCompare(b.label)),
-  };
-}
 
 export const JOB_RECORD = "agent-brief:job";
 

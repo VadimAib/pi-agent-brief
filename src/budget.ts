@@ -237,7 +237,8 @@ export function recordUsage(
   usage: UsageLike,
   limits: BudgetScope,
 ): TurnResult {
-  const tokens = state.tokens + usageTokens(usage);
+  const thisTurn = usageTokens(usage);
+  const tokens = state.tokens + thisTurn;
   const turnCost = usageCost(usage);
 
   let cost = state.cost;
@@ -258,6 +259,27 @@ export function recordUsage(
   const overSinceTurn = over ? (state.overSinceTurn ?? turns) : undefined;
   const next: BudgetState = { tokens, cost, costBasis, turns, overSinceTurn };
 
+  // No ceiling at all: nothing to enforce (Q84).
+  if (limits.maxTokens === UNLIMITED && limits.maxCostUsd === undefined) {
+    return { state: next, verdict: "ok" };
+  }
+
+  // Predictive wrap-up: fire one turn early so the child gets a summary turn.
+  // `tokens + 1.2 * thisTurn >= maxTokens` means this turn is likely the last
+  // one that can complete before the ceiling is crossed (M4). Only fires when
+  // still strictly under the ceiling: `tokens === maxTokens` is inclusive, ok.
+  if (
+    tokens < limits.maxTokens &&
+    limits.maxTokens !== UNLIMITED &&
+    tokens + Math.floor(1.2 * thisTurn) >= limits.maxTokens
+  ) {
+    return {
+      state: next,
+      verdict: "wrap-up",
+      reason: `tokens ${tokens} + ${Math.floor(1.2 * thisTurn)} predicted >= maxTokens ${limits.maxTokens}; wrapping up at the next turn boundary`,
+    };
+  }
+
   if (!over) return { state: next, verdict: "ok" };
 
   const exceeded: string[] = [];
@@ -265,10 +287,9 @@ export function recordUsage(
   if (overCost) exceeded.push(`cost ${formatCost(cost)} > maxCostUsd ${formatCost(limits.maxCostUsd)}`);
   const figures = exceeded.join(", ");
 
-  if (state.overSinceTurn === undefined) {
-    return { state: next, verdict: "wrap-up", reason: `${figures}; wrapping up at the next turn boundary` };
-  }
-  return { state: next, verdict: "abort", reason: `${figures}; still over after the grace turn` };
+  // Hard abort at 100%: no grace turn. The predictive wrap-up already gave the
+  // child a summary turn (M4).
+  return { state: next, verdict: "abort", reason: `${figures}; hard abort at the ceiling` };
 }
 
 /**

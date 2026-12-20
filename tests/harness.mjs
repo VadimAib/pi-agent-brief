@@ -547,31 +547,6 @@ scenario("progress callback (Q63)", async () => {
   equal(seen.map((entry) => entry.total), [2, 2], "total is the step count");
 });
 
-scenario("live view registration (Q82)", async () => {
-  // The live view needs the client that drives the child, registered before the spawn and
-  // released after the stop, so it never holds a client `runChild` has already stopped.
-  const { client, state } = fakeClient({ text: "one" });
-  const events = [];
-  const planned = planBrief({ agent: "worker", task: "watch me" });
-  assert("plan" in planned, "planBrief rejected a valid single call");
-
-  const base = deps({ clients: [{ client, state }] });
-  const result = await executePlan(planned.plan, {
-    ...base,
-    onClient: (label, agent, registered) => {
-      events.push(`start:${label}:${agent.name}:${registered === client}`);
-    },
-    onClientEnd: (label) => events.push(`end:${label}:stops=${state.stops}`),
-  });
-
-  equal(result.outcomes[0].status, "ok", "status");
-  equal(
-    events,
-    ["start:worker:worker:true", "end:worker:stops=1"],
-    "onClient/onClientEnd order, client identity, and the stop before the end",
-  );
-});
-
 scenario("resume a saved session (Q65)", async () => {
   // A resume path reopens the saved session before the prompt.
   const { client, state } = fakeClient({ sessionFile: "/sessions/old.jsonl" });

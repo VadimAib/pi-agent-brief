@@ -10,7 +10,7 @@
  *   C1  Does the session ceiling hold under `tasks[]` concurrency?
  *   C2  Does a step refuse to start when the remaining budget is below the child's
  *       measured fixed cost?
- *   C3  Is there a read surface for accumulated session spend (`/brief-usage`)?
+ *   C3  Is there a read surface for accumulated session spend?
  *   C4  Do background jobs survive a parent restart?
  *
  * C1 is answered by Q78: per-child budget isolation. Each step reserves only
@@ -197,9 +197,9 @@ async function setup(branch: unknown[] = []): Promise<Api> {
 }
 
 describe("C3 — is there a read surface for accumulated session spend?", () => {
-  it("registers /brief-usage, /brief-progress, /brief-live and /brief-cancel alongside /agents (Q71, Q82, Q85)", async () => {
+  it("registers /brief-cancel alongside /agents (Q85)", async () => {
     const { commands } = await setup();
-    expect(commands).toEqual(["agents", "brief-usage", "brief-progress", "brief-live", "brief-cancel"]);
+    expect(commands).toEqual(["agents", "brief-cancel"]);
   });
 });
 

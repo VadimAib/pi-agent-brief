@@ -181,24 +181,32 @@ describe("recordUsage: token ceiling", () => {
 
   it("treats the ceiling as inclusive", () => {
     expect(run([usage(50, 50)], limits).verdict).toBe("ok");
-    expect(run([usage(50, 51)], limits).verdict).toBe("wrap-up");
+    expect(run([usage(50, 51)], limits).verdict).toBe("abort");
   });
 
-  it("wraps up on the crossing turn, then aborts one turn later", () => {
+  it("hard aborts at 100% with no grace turn", () => {
     const first = recordUsage(emptyBudget(), usage(60, 60), limits);
-    expect(first.verdict).toBe("wrap-up");
-    expect(first.reason).toBe("tokens 120 > maxTokens 100; wrapping up at the next turn boundary");
+    expect(first.verdict).toBe("abort");
+    expect(first.reason).toContain("hard abort at the ceiling");
+  });
 
-    const second = recordUsage(first.state, usage(10, 10), limits);
-    expect(second.verdict).toBe("abort");
-    expect(second.reason).toBe("tokens 140 > maxTokens 100; still over after the grace turn");
+  it("predictive wrap-up fires one turn before crossing", () => {
+    // 40 tokens, under 100: 40 + 1.2*40 = 88 < 100 -> ok
+    const ok = recordUsage(emptyBudget(), usage(20, 20), limits);
+    expect(ok.verdict).toBe("ok");
+    // 90 tokens, under 100: 90 + 1.2*50 = 150 >= 100 -> predictive wrap-up
+    const wrap = recordUsage(ok.state, usage(25, 25), limits);
+    expect(wrap.verdict).toBe("wrap-up");
+    expect(wrap.reason).toContain("predicted");
+    // next turn: 110 > 100 -> hard abort
+    const abort = recordUsage(wrap.state, usage(10, 10), limits);
+    expect(abort.verdict).toBe("abort");
+    expect(abort.reason).toContain("hard abort at the ceiling");
   });
 
   it("records the turn the ceiling was crossed on", () => {
     const first = recordUsage(emptyBudget(), usage(60, 60), limits);
     expect(first.state.overSinceTurn).toBe(1);
-    const second = recordUsage(first.state, usage(10, 10), limits);
-    expect(second.state.overSinceTurn).toBe(1);
   });
 
   it("accumulates across turns", () => {
@@ -216,10 +224,10 @@ describe("recordUsage: cost ceiling", () => {
     expect(result.state.cost).toBe(5);
   });
 
-  it("fires when the accumulated cost passes the ceiling", () => {
+  it("hard aborts when the accumulated cost passes the ceiling", () => {
     const result = run([usage(10, 10, 0.03)], { maxTokens: 1_000_000, maxCostUsd: 0.02 });
-    expect(result.verdict).toBe("wrap-up");
-    expect(result.reason).toBe("cost $0.0300 > maxCostUsd $0.0200; wrapping up at the next turn boundary");
+    expect(result.verdict).toBe("abort");
+    expect(result.reason).toBe("cost $0.0300 > maxCostUsd $0.0200; hard abort at the ceiling");
   });
 
   it("does not fire when the provider reports no cost, and says so", () => {
@@ -235,14 +243,14 @@ describe("recordUsage: cost ceiling", () => {
 
   it("still enforces the token ceiling when the cost is unavailable", () => {
     const result = run([usage(60, 60)], { maxTokens: 100, maxCostUsd: 0.01 });
-    expect(result.verdict).toBe("wrap-up");
+    expect(result.verdict).toBe("abort");
     expect(result.reason).toContain("tokens 120 > maxTokens 100");
   });
 
   it("reports both ceilings when both are exceeded", () => {
     const result = run([usage(60, 60, 0.5)], { maxTokens: 100, maxCostUsd: 0.1 });
     expect(result.reason).toBe(
-      "tokens 120 > maxTokens 100, cost $0.5000 > maxCostUsd $0.1000; wrapping up at the next turn boundary",
+      "tokens 120 > maxTokens 100, cost $0.5000 > maxCostUsd $0.1000; hard abort at the ceiling",
     );
   });
 });

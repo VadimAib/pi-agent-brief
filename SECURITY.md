@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`pi-agent-brief` is pre-1.0 (`0.2.0`). Only the latest published version is supported.
+`pi-agent-brief` is pre-1.0 (`0.8.0`). Only the latest published version is supported.
 
 ## Reporting a vulnerability
 
@@ -64,12 +64,6 @@ inherits the user's full filesystem access.
 
 `resume` reopens a session file: the rules are re-applied for the new agent, but the
 restored conversation may contain results produced under a different agent's rules.
-
-The live view (`/brief-live`) lets the human send a message to a running child (`steer`,
-`follow up`) and pull its digest into the main session. It does not bypass the child's
-permission rules: a message is a prompt, and every tool the child then calls is still
-checked by the same `tool_call` hook. It also cannot make the child do anything the rules
-deny.
 
 ## Known dependency findings
 

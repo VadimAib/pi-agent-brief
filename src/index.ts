@@ -32,7 +32,7 @@ import {
   type BudgetScope,
 } from "./budget.ts";
 import { describeDecision, evaluatePermission, type PermissionRule } from "./permissions.ts";
-import { appendBudget, appendChildUsage, appendJob, appendRun, readJobRecords, readRunRecords, restoreBudget, restoreJobs, summarizeRuns } from "./records.ts";
+import { appendBudget, appendChildUsage, appendJob, readJobRecords, restoreBudget, restoreJobs } from "./records.ts";
 import { briefOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
 import {
   RULES_ENV,
@@ -42,9 +42,8 @@ import {
   splitModel,
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
-import { createLiveRegistry, liveListEntries, liveListText, manageLiveChild } from "./live.ts";
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult } from "./tool.ts";
-import { agentsListing, buildCatalog, createConversationStore, renderCall, renderResult, renderStepEntry, stepPreview, usageReport, type BriefDetails, type StepEntry } from "./ui.ts";
+import { agentsListing, buildCatalog, createConversationStore, renderCall, renderResult, renderStepEntry, stepPreview, type BriefDetails, type StepEntry } from "./ui.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
@@ -69,9 +68,6 @@ type StructuredContent = NonNullable<AgentToolResult<BriefDetails>["structuredCo
 export default function briefExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
   const conversations = createConversationStore();
-  /** Live children a human can watch and steer (Q82). Bounded; see `createLiveRegistry`. */
-  const live = createLiveRegistry();
-
   let agents: AgentConfig[] = [];
   let sessionRules: PermissionRule[] = [];
   let rulesError: string | undefined;
@@ -144,9 +140,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
     agents = discoverAgents(ctx.cwd, getAgentDir()).agents;
-    // A new session has no live children: the old session's tool calls are gone, and a
-    // stale entry would list a client that `runChild` already stopped (Q82).
-    live.clear();
     // The widget belongs to the previous session; clear it and its ticker (Q87).
     uiContext = ctx;
     clearStepWidget();
@@ -291,25 +284,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
     };
   }
 
-  // The read surface for the spend the extension already records (Q71). Reads the durable
-  // branch, not memory, so it survives compaction and a restart.
-  pi.registerCommand("brief-usage", {
-    description: "Show the session spend and the remaining brief budget",
-    handler: async (_args, ctx) => {
-      const records = readRunRecords(ctx.sessionManager.getBranch() as never);
-      const limits = sessionLimits();
-      ctx.ui.notify(
-        usageReport(summarizeRuns(records), {
-          tokens: counter.state.tokens,
-          maxTokens: limits.maxTokens,
-          cost: counter.state.cost,
-          ...(limits.maxCostUsd === undefined ? {} : { maxCostUsd: limits.maxCostUsd }),
-        }),
-        "info",
-      );
-    },
-  });
-
   /**
    * Active steps and jobs: a live view of what `brief` is doing right now.
    * Populated by `onStepStart`/`onStepEnd` and by the background job lifecycle.
@@ -446,91 +420,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
     if (activeJobs.size > 0) parts.push(`${activeJobs.size} background job(s)`);
     return `brief progress — ${parts.join("; ")}`;
   }
-
-  pi.registerCommand("brief-progress", {
-    description: "Show active brief jobs and steps with their token spend",
-    handler: async (_args, ctx) => {
-      const limits = sessionLimits();
-      const left =
-        limits.maxTokens === UNLIMITED
-          ? "no ceiling"
-          : `${Math.max(0, limits.maxTokens - counter.state.tokens)} left`;
-      const lines: string[] = [];
-      lines.push(
-        `brief progress — session ${counter.state.tokens}${limits.maxTokens === UNLIMITED ? "" : `/${limits.maxTokens}`} tokens (${left})`,
-      );
-
-      const runningSteps = [...activeSteps.values()].filter((s) => s.status === "running");
-      if (runningSteps.length > 0) {
-        lines.push(`  ${runningSteps.length} agent(s) running:`);
-        for (const step of runningSteps) {
-          const forMs = Math.floor((Date.now() - step.startedAt) / 1000);
-          const ctx = step.contextPercent === undefined ? "" : `, ctx=${Math.round(step.contextPercent)}%`;
-          lines.push(`    ${step.label} (${step.agent}) — ${forMs} s${step.tokens === undefined ? "" : `, ${step.tokens} tokens`}${ctx}`);
-        }
-      } else {
-        lines.push("  no agents running");
-      }
-
-      if (activeJobs.size > 0) {
-        lines.push(`  ${activeJobs.size} background job(s) running:`);
-        for (const [jobId, job] of activeJobs) {
-          const forMs = Math.floor((Date.now() - job.startedAt) / 1000);
-          lines.push(`    ${jobId} (${job.label ?? "(unnamed)"}) — ${forMs} s`);
-        }
-      }
-
-      ctx.ui.notify(lines.join("\n"), "info");
-    },
-  });
-
-  // The human's side of a run: watch a child, steer it, stop it, or pull its digest into
-  // the main session (Q82/Q83). A child is reachable while `runChild` is awaiting it.
-  pi.registerCommand("brief-live", {
-    description: "Watch and steer a running brief child",
-    handler: async (_args, ctx) => {
-      if (!ctx.hasUI) {
-        ctx.ui.notify("brief: /brief-live needs an interactive UI", "warning");
-        return;
-      }
-      const children = live.list();
-      if (children.length === 0) {
-        ctx.ui.notify(liveListText(children, Date.now()), "info");
-        return;
-      }
-
-      // Read the running children's stats before listing them, so the selector shows the
-      // tokens spent so far instead of the value from the last finished step (Q85).
-      await Promise.allSettled(
-        children
-          .filter((child) => child.status === "running")
-          .map(async (child) => {
-            try {
-              const stats = await child.client.getSessionStats();
-              child.tokens = stats.tokens?.total;
-              child.contextPercent = stats.contextUsage?.percent ?? undefined;
-              child.sessionFile = stats.sessionFile;
-            } catch {
-              // The child finished between the listing and the read; keep the last value.
-            }
-          }),
-      );
-
-      const entries = liveListEntries(children, Date.now());
-      const choice = await ctx.ui.select(
-        "Live brief children",
-        entries.map((entry) => entry.line),
-      );
-      if (choice === undefined) return;
-      const entry = entries.find((candidate) => candidate.line === choice);
-      if (entry === undefined) return;
-      await manageLiveChild(entry.child, {
-        ui: ctx.ui,
-        mode: ctx.mode,
-        sendToMain: (text) => pi.sendUserMessage(text, { deliverAs: "followUp" }),
-      });
-    },
-  });
 
   // The human's stop for a background job (Q85). A foreground run is stopped with Esc; a
   // background job outlives that signal, so it needs its own command.
@@ -737,14 +626,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
             ),
           runChild,
           onStep,
-          // The live view holds the same client `runChild` drives, so `steer`/`followUp`/
-          // `abort`/`getMessages` act on the running child (Q82).
-          onClient: (label, agent, client) => {
-            live.add({ label, agent: agent.name, client, startedAt: Date.now(), status: "running" });
-          },
-          onClientEnd: (label) => {
-            live.end(label);
-          },
           now: () => Date.now(),
         };
       }
@@ -804,14 +685,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
               blocks.push(formatted.content);
               structured.push(formatted.structuredContent);
               conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
-              appendRun(pi, {
-                label: outcome.label,
-                status: outcome.status,
-                tokens: outcome.tokens,
-                ...(outcome.cost === undefined ? {} : { cost: outcome.cost }),
-                ...(outcome.sessionFile === undefined ? {} : { sessionFile: outcome.sessionFile }),
-                at: Date.now(),
-              });
             }
             appendBudget(pi, counter.state);
             const lastStructured = structured[structured.length - 1]!;
@@ -876,8 +749,7 @@ export default function briefExtension(pi: ExtensionAPI): void {
         }
       }, signal);
 
-      // Live progress ticker: updates the host while steps run, so the user sees what is
-      // happening without calling /brief-progress (Q79).
+      // Live progress ticker: updates the host while steps run.
       let progressTicker: ReturnType<typeof setInterval> | undefined;
       if (onUpdate !== undefined) {
         progressTicker = setInterval(() => {
@@ -915,14 +787,6 @@ export default function briefExtension(pi: ExtensionAPI): void {
         blocks.push(formatted.content);
         structured.push(formatted.structuredContent);
         conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
-        appendRun(pi, {
-          label: outcome.label,
-          status: outcome.status,
-          tokens: outcome.tokens,
-          ...(outcome.cost === undefined ? {} : { cost: outcome.cost }),
-          ...(outcome.sessionFile === undefined ? {} : { sessionFile: outcome.sessionFile }),
-          at: Date.now(),
-        });
       }
       appendBudget(pi, counter.state);
 

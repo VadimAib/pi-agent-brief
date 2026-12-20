@@ -69,7 +69,6 @@ function messageEnd(input: number, output: number, cost?: number): unknown {
 
 interface FakeClient extends ChildClient {
   prompts: string[];
-  steers: string[];
   followUps: string[];
   abortCount: number;
   startCount: number;
@@ -83,7 +82,6 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
   const listeners: Array<(event: unknown) => void> = [];
   const client: FakeClient = {
     prompts: [],
-    steers: [],
     followUps: [],
     abortCount: 0,
     startCount: 0,
@@ -108,9 +106,6 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
       client.prompts.push(message);
       for (const event of events) for (const listener of listeners) listener(event);
     },
-    async steer(message) {
-      client.steers.push(message);
-    },
     async followUp(message) {
       client.followUps.push(message);
     },
@@ -128,9 +123,6 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     async getLastAssistantText() {
       if (client.startCount === 0) throw new Error("Client not started");
       return "the digest";
-    },
-    async getMessages() {
-      return [];
     },
     async switchSession(path) {
       client.switches.push(path);
@@ -486,21 +478,23 @@ describe("runChild", () => {
     expect(client.stopCount).toBe(1);
   });
 
-  it("sends one wrap-up follow-up when the soft limit fires", async () => {
-    const client = fakeClient([messageEnd(600, 600)]);
+  it("sends one wrap-up follow-up when the predictive limit fires", async () => {
+    // 800 tokens, under the 1000 ceiling but 800 + 1.2*800 = 1760 >= 1000 → predictive wrap-up
+    const client = fakeClient([messageEnd(400, 400)]);
     const result = await runChild(request(client));
     expect(client.followUps).toEqual([WRAP_UP_MESSAGE]);
     expect(client.abortCount).toBe(0);
     expect(result.status).toBe("ok");
-    expect(result.budgetReason).toContain("wrapping up at the next turn boundary");
+    expect(result.budgetReason).toContain("predicted");
   });
 
-  it("aborts when the ceiling is still exceeded one turn later", async () => {
-    const client = fakeClient([messageEnd(600, 600), messageEnd(600, 600)]);
+  it("hard aborts at 100% with no grace turn", async () => {
+    // 1200 > 1000 → hard abort immediately, no wrap-up first
+    const client = fakeClient([messageEnd(600, 600)]);
     const result = await runChild(request(client));
     expect(client.abortCount).toBe(1);
     expect(result.status).toBe("aborted");
-    expect(result.budgetReason).toContain("still over after the grace turn");
+    expect(result.budgetReason).toContain("hard abort at the ceiling");
   });
 
   it("reports a timeout and aborts", async () => {
@@ -589,7 +583,8 @@ describe("runChild", () => {
         sessionLimits: { maxTokens: 1_000_000 },
       }),
     );
-    expect(client.followUps).toEqual([WRAP_UP_MESSAGE]);
+    expect(client.abortCount).toBe(1);
+    expect(result.status).toBe("aborted");
     expect(result.budgetReason).toContain("tokens 1001100 > maxTokens 1000000");
   });
 

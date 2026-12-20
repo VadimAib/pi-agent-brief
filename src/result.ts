@@ -41,6 +41,8 @@ export interface BriefOutcome {
   sessionRemaining?: number;
   /** Set when the budget, not the agent, ended the run (Q80). */
   budgetReason?: string;
+  /** Set when the caller aborted the run (T6). */
+  stopReason?: string;
   /** The child's accumulated usage, so the parent can record it with `appendUsage` (Q85). */
   usage?: UsageTotals;
   text: string;
@@ -65,6 +67,8 @@ export interface BriefStructured {
   over?: number;
   /** Why the budget ended the run; `null` when it did not (Q80). */
   budgetReason?: string | null;
+  /** Why the caller stopped the run; `null` when it did not (T6). */
+  stopReason?: string | null;
 }
 
 /**
@@ -83,6 +87,7 @@ const stepFields = {
   truncated: Type.Boolean(),
   over: Type.Optional(Type.Number()),
   budgetReason: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  stopReason: Type.Optional(Type.Union([Type.String(), Type.Null()])),
 };
 
 const briefStepSchema = Type.Object(stepFields);
@@ -128,6 +133,11 @@ export function budgetLine(outcome: BriefOutcome): string | undefined {
   return outcome.budgetReason === undefined ? undefined : `[budget] ${outcome.budgetReason}`;
 }
 
+/** The second line: why the caller stopped the run. Absent when the agent ended it (T6). */
+export function stopReasonLine(outcome: BriefOutcome): string | undefined {
+  return outcome.stopReason === undefined ? undefined : `[aborted] ${outcome.stopReason}`;
+}
+
 /**
  * Envelope plus truncated body. The truncation notice names the original size, so a reader
  * can tell "this is all of it" from "this is the first 50 KB".
@@ -139,7 +149,11 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
   };
   const body = truncateHead(outcome.text, limit);
   const budget = budgetLine(outcome);
-  const header = budget === undefined ? envelopeLine(outcome) : `${envelopeLine(outcome)}\n${budget}`;
+  const stop = stopReasonLine(outcome);
+  const parts = [envelopeLine(outcome)];
+  if (budget !== undefined) parts.push(budget);
+  if (stop !== undefined) parts.push(stop);
+  const header = parts.join("\n");
   const content = body.truncated
     ? `${header}\n${body.content}\n[truncated: ${body.totalLines} lines, ${body.totalBytes} bytes total]`
     : `${header}\n${body.content}`;
@@ -160,6 +174,7 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
       over:
         outcome.maxTokens === UNLIMITED ? 0 : Math.max(0, outcome.tokens - outcome.maxTokens),
       budgetReason: outcome.budgetReason ?? null,
+      stopReason: outcome.stopReason ?? null,
     },
   };
 }

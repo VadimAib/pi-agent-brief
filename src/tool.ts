@@ -335,13 +335,6 @@ export interface DispatchDeps {
   signal?: AbortSignal;
   /** Called as each step finishes, in completion order, so the caller can stream progress (Q63). */
   onStep?(outcome: BriefOutcome, index: number, total: number): void;
-  /**
-   * Called right before a child starts, with the client that will drive it, so a live view
-   * can read and steer it (Q82). The client is live until `onClientEnd` fires.
-   */
-  onClient?(label: string, agent: AgentConfig, client: ChildClient): void;
-  /** Called after the child has stopped, so the live view can mark it done (Q82). */
-  onClientEnd?(label: string): void;
   /** Injected so the record timestamp is not read from a clock inside a pure module. */
   now(): number;
 }
@@ -368,6 +361,7 @@ function toOutcome(
     sessionFile: run.sessionFile,
     sessionRemaining,
     ...(run.budgetReason === undefined ? {} : { budgetReason: run.budgetReason }),
+    ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
     ...(run.usage === undefined ? {} : { usage: run.usage }),
     text: run.text,
   };
@@ -482,32 +476,25 @@ export async function executePlan(plan: BriefPlan, deps: DispatchDeps): Promise<
       const resumePath =
         plan.resume !== undefined && index === (plan.resumedStepIndex ?? 0) ? plan.resume : undefined;
       const client = deps.createClient(agent);
-      // Register before the spawn and unregister after the stop, so a live view never holds
-      // a client that `runChild` has already stopped (Q82).
-      deps.onClient?.(step.label, agent, client);
-      try {
-        return await deps.runChild({
+      return await deps.runChild({
+        agent,
+        task,
+        cwd: deps.cwd,
+        callLimits: effectiveCallLimits,
+        sessionLimits: deps.sessionLimits,
+        counter: deps.counter,
+        ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
+        ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+        ...(resumePath === undefined ? {} : { resume: resumePath }),
+        ...(plan.context === undefined ? {} : { context: plan.context }),
+        client,
+        // Effective skills for this step: union of call-level and step-level (agent-level
+        // is unioned inside planSkills via deps.skillPointers) (Q67).
+        skillPointers: deps.skillPointers(
           agent,
-          task,
-          cwd: deps.cwd,
-          callLimits: effectiveCallLimits,
-          sessionLimits: deps.sessionLimits,
-          counter: deps.counter,
-          ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
-          ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-          ...(resumePath === undefined ? {} : { resume: resumePath }),
-          ...(plan.context === undefined ? {} : { context: plan.context }),
-          client,
-          // Effective skills for this step: union of call-level and step-level (agent-level
-          // is unioned inside planSkills via deps.skillPointers) (Q67).
-          skillPointers: deps.skillPointers(
-            agent,
-            step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills),
-          ),
-        });
-      } finally {
-        deps.onClientEnd?.(step.label);
-      }
+          step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills),
+        ),
+      });
     };
 
     // Serialize writer steps in tasks[] to prevent two children with write/edit/bash
