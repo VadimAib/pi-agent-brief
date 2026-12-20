@@ -242,6 +242,7 @@ export function buildArgs(
   extensionPath?: string,
   thinking: ThinkingLevel | undefined = agent.thinking,
   noExtensions = false,
+  noSkills = false,
 ): string[] {
   const args: string[] = [];
 
@@ -249,6 +250,8 @@ export function buildArgs(
   // entry is not discovered by the child, so without `-ne` the child discovers the
   // installed copy and conflicts with the explicit `--extension` (Q88).
   if (agent.extensions === false || noExtensions) args.push("-ne");
+  // `skills: false` on the agent (and no call-level list) disables the child's loader.
+  if (noSkills) args.push("--no-skills");
   if (extensionPath !== undefined) args.push("--extension", extensionPath);
   if (thinking !== undefined) args.push("--thinking", thinking);
   if (agent.tools !== undefined) {
@@ -297,6 +300,7 @@ export function createClient(
   parent: ParentDefaults = {},
   extensionPath?: string,
   modelOverride?: string,
+  noSkills = false,
 ): ChildClient {
   const handoff = writeRulesFile(agent.permissions ?? [], cwd);
   const cliPath = resolveHostCliPath();
@@ -320,6 +324,7 @@ export function createClient(
       extensionPath,
       thinking,
       extensionPath !== undefined && isCheckoutEntry(extensionPath, getAgentDir(), cwd),
+      noSkills,
     ),
   });
 

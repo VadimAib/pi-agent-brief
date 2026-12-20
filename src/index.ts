@@ -27,12 +27,13 @@ import {
   MAX_TOKENS_FLAG,
   UNLIMITED,
   ceilingOrNull,
+  emptyBudget,
   formatCost,
   type BudgetScope,
 } from "./budget.ts";
 import { describeDecision, evaluatePermission, type PermissionRule } from "./permissions.ts";
 import { appendBudget, appendChildUsage, appendJob, appendStepEntry, readJobRecords, restoreBudget, restoreJobs } from "./records.ts";
-import { agentOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
+import { agentToolOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
 import {
   RULES_ENV,
   createClient,
@@ -41,8 +42,8 @@ import {
   splitModel,
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
-import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult } from "./tool.ts";
-import { agentsListing, buildCatalog, createConversationStore, renderCall, renderResult, renderStepEntry, stepPreview, type BriefDetails, type StepEntry } from "./ui.ts";
+import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
+import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, stepPreview, type BriefDetails, type StepEntry } from "./ui.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
@@ -66,7 +67,6 @@ type StructuredContent = NonNullable<AgentToolResult<BriefDetails>["structuredCo
 
 export default function agentExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
-  const conversations = createConversationStore();
   let agents: AgentConfig[] = [];
   let sessionRules: PermissionRule[] = [];
   let rulesError: string | undefined;
@@ -77,6 +77,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
   interface BriefJob {
     status: "running" | "completed" | "failed" | "interrupted" | "cancelled";
     result?: BriefDetails;
+    /** The formatted envelope + digest, so `agent-result` returns what a foreground call returns. */
+    content?: string;
     error?: string;
     steps: BriefOutcome[];
     /** Present on a job restored from the branch: the digest is not retained (Q72). */
@@ -93,6 +95,15 @@ export default function agentExtension(pi: ExtensionAPI): void {
   const MAX_JOBS = 1000;
 
   const jobs = new Map<string, BriefJob>();
+
+  /**
+   * The session budget accumulator: one object for the whole parent session, restored from
+   * the branch on `session_start` and shared by foreground calls and background jobs, so a
+   * second call cannot reset the ceiling (Q32/Q37/Q65).
+   */
+  const sessionCounter: SessionCounter = { state: emptyBudget(), reserved: 0 };
+  /** Set when the durable budget record is corrupt; the safe answer is to refuse. */
+  let budgetError: string | undefined;
 
   /**
    * Finish a job unless the caller cancelled it (Q77). A cancelled job must not come back as
@@ -165,9 +176,16 @@ export default function agentExtension(pi: ExtensionAPI): void {
       }
     }
 
-    // Parent role: session budget is tracked per child now, so there is no shared
-    // counter to restore from the branch. Each step starts from zero.
-    restoreBudget(ctx.sessionManager.getBranch() as never);
+    // Parent role: recover the session budget from the branch, never from message sums.
+    // A corrupt record means the spend is unknown; refusing is the only safe answer.
+    const restored = restoreBudget(ctx.sessionManager.getBranch() as never);
+    if ("error" in restored) {
+      budgetError = restored.error;
+    } else {
+      budgetError = undefined;
+      sessionCounter.state = restored.state;
+      sessionCounter.reserved = 0;
+    }
 
     // Parent role: recover background jobs from the branch (Q72). A job recorded as
     // `running` was cut off by the restart and is reported as `interrupted`.
@@ -470,6 +488,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
     parameters: Type.Object({
       agent: Type.Optional(Type.String({ description: "Agent name. Defaults to worker." })),
       task: Type.Optional(Type.String({ description: "The task for one child." })),
+      label: Type.Optional(
+        Type.String({ description: "Display label for a single task; defaults to the agent name." }),
+      ),
       tasks: Type.Optional(
         Type.Array(
           Type.Object(
@@ -548,9 +569,18 @@ export default function agentExtension(pi: ExtensionAPI): void {
             "Model for every step in this call, as provider/model-id. A step's own `model` wins; absent inherits the agent's model or the parent session's.",
         }),
       ),
-      // maxTokens / maxCostUsd are deliberately NOT accepted on the agent call itself.
-      // They can only be set via the host CLI flags (agent-max-tokens, agent-max-cost-usd)
-      // so that agents — even careless ones — cannot impose an unauthorized ceiling.
+      maxTokens: Type.Optional(
+        Type.Number({
+          description:
+            "Per-child token ceiling; the default ceiling for every step in this call. A step's own `maxTokens` wins over it. The session ceiling (`--agent-max-tokens`) remains the total and clamps each child to what is left.",
+        }),
+      ),
+      maxCostUsd: Type.Optional(
+        Type.Number({
+          description:
+            "Per-child USD ceiling; the default ceiling for every step in this call. A step's own `maxCostUsd` wins over it. The session ceiling (`--agent-max-cost-usd`) remains the total and is enforced only when the provider reports cost.",
+        }),
+      ),
       timeoutMs: Type.Optional(
         Type.Number({ description: "Wall-clock checkpoint; the session survives for resume." }),
       ),
@@ -577,7 +607,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         }),
       ),
     }),
-    outputSchema: agentOutputSchema,
+    outputSchema: agentToolOutputSchema,
     promptSnippet: "agent: delegate to an isolated subagent with a hard cost ceiling",
     promptGuidelines: [
       "Use agent when a task would flood the context with exploration or produce a large diff.",
@@ -586,6 +616,13 @@ export default function agentExtension(pi: ExtensionAPI): void {
     ],
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      if (budgetError !== undefined) {
+        return {
+          content: [{ type: "text", text: `agent: ${budgetError}` }],
+          details: {},
+          isError: true,
+        };
+      }
       const planned = planBrief(params);
       if ("error" in planned) {
         return {
@@ -625,6 +662,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         return {
           cwd: ctx.cwd,
           sessionLimits: sessionLimits(),
+          sessionCounter,
           maxConcurrent: concurrency(),
           // A background job outlives the tool call that started it, so it is deliberately
           // not tied to that call's signal (Q76).
@@ -632,7 +670,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
           resolveAgent: (name) => agents.find((agent) => agent.name === name),
           skillPointers: (agent, callSkills) =>
             planSkills(skills.skills, agent.skills, callSkills, lastUserPrompt).pointers,
-          createClient: (agent, model) =>
+          noSkills: (agent, callSkills) =>
+            planSkills(skills.skills, agent.skills, callSkills, lastUserPrompt).disabled,
+          createClient: (agent, model, noSkills) =>
             createClient(
               agent,
               ctx.cwd,
@@ -644,6 +684,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
               },
               EXTENSION_ENTRY,
               model,
+              noSkills,
             ),
           runChild,
           onStep,
@@ -705,21 +746,13 @@ export default function agentExtension(pi: ExtensionAPI): void {
               const formatted = formatResult(outcome);
               blocks.push(formatted.content);
               structured.push(formatted.structuredContent);
-              conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
             }
-            appendBudget(pi, {
-              tokens: result.outcomes.reduce((sum, o) => sum + o.tokens, 0),
-              turns: result.outcomes.length,
-              costBasis: "billed",
-              cost: result.outcomes.reduce((sum, o) => sum + (o.cost ?? 0), 0) || undefined,
-              overSinceTurn: undefined,
-            });
             const lastStructured = structured[structured.length - 1]!;
             const lastOutcome = result.outcomes[result.outcomes.length - 1]!;
             const finalStructured: BriefStructured =
               plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
             const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
-            if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps })) return;
+            if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps, content: blocks.join("\n\n") })) return;
             activeJobs.delete(jobId);
             appendJob(pi, {
               jobId,
@@ -735,6 +768,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
             if (!settleJob(jobId, { status: "failed", error: String(error), steps: jobSteps })) return;
             activeJobs.delete(jobId);
             appendJob(pi, { jobId, status: "failed", error: String(error), at: Date.now() });
+          } finally {
+            // Persist the cumulative session spend even when the job failed or was refused.
+            appendBudget(pi, sessionCounter.state);
           }
         })();
 
@@ -798,6 +834,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
       } finally {
         if (progressTicker !== undefined) clearInterval(progressTicker);
         clearStepWidget(stepLabels);
+        // Persist the cumulative session spend even when the call was refused or threw.
+        appendBudget(pi, sessionCounter.state);
       }
 
       if (result.refused !== undefined) {
@@ -814,16 +852,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         const formatted = formatResult(outcome);
         blocks.push(formatted.content);
         structured.push(formatted.structuredContent);
-        conversations.add({ label: outcome.label, text: outcome.text, at: Date.now() });
       }
-      appendBudget(pi, {
-        tokens: result.outcomes.reduce((sum, o) => sum + o.tokens, 0),
-        turns: result.outcomes.length,
-        costBasis: "billed",
-        cost: result.outcomes.reduce((sum, o) => sum + (o.cost ?? 0), 0) || undefined,
-        overSinceTurn: undefined,
-      });
-
       // Mark any steps still running as done (refusal or early return).
       for (const step of plan.steps) {
         const existing = activeSteps.get(step.label);
@@ -868,7 +897,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         Type.Boolean({ description: "Stop a running job instead of collecting it." }),
       ),
     }),
-    outputSchema: agentOutputSchema,
+    outputSchema: agentToolOutputSchema,
 
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
       const jobId = typeof params?.jobId === "string" ? params.jobId : undefined;
@@ -997,7 +1026,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
 
       const result = job.result!;
       return {
-        content: [{ type: "text", text: result.text ?? "" }],
+        content: [{ type: "text", text: job.content ?? result.text ?? "" }],
         details: result,
         structuredContent: result as unknown as StructuredContent,
       };

@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
+import { emptyBudget } from "../src/budget.ts";
 import type { RunOutcome, RunRequest } from "../src/runner.ts";
 import type { BriefOutcome } from "../src/result.ts";
 import { isWriterAgent, isWriterStep, MAX_STEPS, executePlan, planBrief, type DispatchDeps } from "../src/tool.ts";
@@ -143,7 +144,7 @@ describe("planBrief: tasks and chain", () => {
 });
 
 describe("planBrief: options", () => {
-  it("accepts skills and a timeout (ceilings are flag-only)", () => {
+  it("accepts skills and a timeout (ceilings are set per call or per step)", () => {
     const result = planBrief({
       task: "a",
       skills: ["review"],
@@ -187,15 +188,28 @@ describe("planBrief: options", () => {
     });
   });
 
-  it("rejects ceiling parameters on the agent call itself", () => {
+  it("accepts ceiling parameters on the agent call as per-child defaults", () => {
+    const planned = planBrief({ task: "a", maxTokens: 4000, maxCostUsd: 0.5 });
+    expect("plan" in planned).toBe(true);
+    if ("plan" in planned) {
+      expect(planned.plan.maxTokens).toBe(4000);
+      expect(planned.plan.maxCostUsd).toBe(0.5);
+    }
+  });
+
+  it("rejects an invalid call-level maxTokens", () => {
     expect(planBrief({ task: "a", maxTokens: 0 })).toEqual({
-      error:
-        '"maxTokens" and "maxCostUsd" are not accepted on agent(); set them via the agent-max-tokens / agent-max-cost-usd flags instead',
+      error: '"maxTokens" must be a positive integer',
     });
+  });
+
+  it("rejects an invalid call-level maxCostUsd", () => {
     expect(planBrief({ task: "a", maxCostUsd: -1 })).toEqual({
-      error:
-        '"maxTokens" and "maxCostUsd" are not accepted on agent(); set them via the agent-max-tokens / agent-max-cost-usd flags instead',
+      error: '"maxCostUsd" must be a non-negative number',
     });
+  });
+
+  it("rejects an invalid call-level timeoutMs", () => {
     expect(planBrief({ task: "a", timeoutMs: 0 })).toEqual({
       error: '"timeoutMs" must be a positive integer',
     });
@@ -261,6 +275,30 @@ describe("executePlan", () => {
     expect(result.outcomes).toEqual([]);
   });
 
+  it("carries the session spend across calls through the shared counter (Q32/Q37)", async () => {
+    const { deps, requests } = harness(
+      [agent("worker")],
+      [outcome("a", { tokens: 6_000 }), outcome("b", { tokens: 6_000 })],
+    );
+    deps.sessionLimits = { maxTokens: 10_000 };
+    deps.sessionCounter = { state: emptyBudget(), reserved: 0 };
+    const plan = { mode: "single" as const, steps: [{ agent: "worker", task: "t", label: "w" }] };
+
+    const first = await executePlan(plan, deps);
+    expect(first.refused).toBeUndefined();
+    expect(deps.sessionCounter.state.tokens).toBe(6_000);
+
+    // The second call is clamped to what the session has left, not the full ceiling.
+    await executePlan(plan, deps);
+    expect(requests[1]?.callLimits.maxTokens).toBe(4_000);
+    expect(deps.sessionCounter.state.tokens).toBe(12_000);
+
+    // A third call is refused: the session is over its ceiling.
+    const third = await executePlan(plan, deps);
+    expect(third.refused).toContain("session budget exhausted");
+    expect(requests).toHaveLength(2);
+  });
+
   it("stops a chain at the step that exhausts the budget", async () => {
     const { deps, requests } = harness([agent("worker")], [outcome("a"), outcome("b")]);
     deps.sessionLimits = { maxTokens: 2_500 };
@@ -282,6 +320,19 @@ describe("executePlan", () => {
     expect(requests).toHaveLength(1);
     expect(result.outcomes).toHaveLength(1);
     expect(result.refused).toContain("session budget exhausted");
+  });
+
+  it("forwards the agent's skills: false to createClient as noSkills", async () => {
+    const { deps } = harness([agent("worker", { skills: false })]);
+    const seen: Array<boolean | undefined> = [];
+    deps.noSkills = (entry, callSkills) =>
+      entry.skills === false && (callSkills === undefined || callSkills.length === 0);
+    deps.createClient = (_agent, _model, noSkills) => {
+      seen.push(noSkills);
+      return {} as never;
+    };
+    await executePlan({ mode: "single", steps: [{ agent: "worker", task: "t", label: "w" }] }, deps);
+    expect(seen).toEqual([true]);
   });
 
   it("resolves the per-call ceiling as agent over the constant", async () => {
@@ -361,6 +412,50 @@ describe("executePlan: per-step budget (Q78)", () => {
     );
     expect(requests[0]?.callLimits.maxCostUsd).toBe(0.25);
     expect(requests[1]?.callLimits.maxCostUsd).toBe(0.5);
+  });
+
+  it("uses the call-level ceiling as the per-child default", async () => {
+    const { deps, requests } = harness([agent("worker")]);
+    await executePlan(
+      {
+        mode: "tasks",
+        maxTokens: 4000,
+        steps: [
+          { agent: "worker", task: "a", label: "a" },
+          { agent: "worker", task: "b", label: "b" },
+        ],
+      },
+      deps,
+    );
+    // Both children inherit the call-level ceiling; each gets it independently.
+    expect(requests[0]?.callLimits.maxTokens).toBe(4000);
+    expect(requests[1]?.callLimits.maxTokens).toBe(4000);
+  });
+
+  it("lets a step's own maxTokens override the call-level ceiling", async () => {
+    const { deps, requests } = harness([agent("worker")]);
+    await executePlan(
+      {
+        mode: "tasks",
+        maxTokens: 4000,
+        steps: [
+          { agent: "worker", task: "a", label: "a", maxTokens: 30_000 },
+          { agent: "worker", task: "b", label: "b" },
+        ],
+      },
+      deps,
+    );
+    expect(requests[0]?.callLimits.maxTokens).toBe(30_000);
+    expect(requests[1]?.callLimits.maxTokens).toBe(4000);
+  });
+
+  it("lets the agent ceiling win over a missing call-level ceiling", async () => {
+    const { deps, requests } = harness([agent("worker", { maxTokens: 500 })]);
+    await executePlan(
+      { mode: "tasks", steps: [{ agent: "worker", task: "a", label: "a" }] },
+      deps,
+    );
+    expect(requests[0]?.callLimits.maxTokens).toBe(500);
   });
 
   it("rejects a non-positive per-step maxTokens", () => {

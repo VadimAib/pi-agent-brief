@@ -2,6 +2,50 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [Unreleased]
+
+Post-1.0.0 fixes from the full re-check of the declared surface. No version bump yet;
+releases are cut separately.
+
+### Fixed
+- **The session ceiling is durable and shared across calls.** The 1.0.0 wiring discarded
+  the restored budget, so `--agent-max-tokens`/`--agent-max-cost-usd` acted as a per-call
+  limit: a second call started from zero and a session could exceed its ceiling. The
+  session counter is now restored on `session_start`, shared by every foreground call and
+  background job, and persisted after each call. A second call is clamped to the remaining
+  headroom; an over-ceiling session refuses to start (Q32/Q37/Q65).
+- **`skills: false` now reaches the child.** The `disabled` plan was computed but never
+  forwarded, so the flag was a no-op. `createClient` now takes a `noSkills` argument and
+  the child is started with `--no-skills`.
+- **`agent-result` returns the envelope, not just the digest text.** A completed job
+  carries the same formatted envelope + digest a foreground call returns.
+
+### Changed
+- **`extensions` is `true`/`false` only; a list is a load error.** The host exposes no
+  extension allowlist flag, so a list could not be enforced and would have been a silent
+  no-op. `AgentConfig.extensions` is now a `boolean`.
+- **`isolated` is a load error, not a parsed field.** It had no consumer; accepting it
+  would have been the silent skip the load contract forbids.
+- **`denied` and `refused` removed from the status contract.** `runChild` never emitted
+  them and a budget refusal is an `isError` text, not an outcome; keeping them implied a
+  status that could not occur. `BriefStatus` is now `ok | timeout | aborted | error`.
+- **`agent-result` and the background start declare `agentToolOutputSchema`**, a union of
+  the step envelope and the job-status shape (`jobId`, `status` in `accepted | running |
+  completed | failed | interrupted | cancelled`), so codemode scripts can validate every
+  reply.
+- **The write-only conversation store was removed.** No reader existed; the digest is not
+  retained in memory (the child's session file holds the conversation).
+- **`label` is now in the top-level `agent()` schema** for a single task.
+- **Docs brought to 1.0.0**: `README.md`, `SECURITY.md` and `CONTRIBUTING.md` no longer
+  describe the 0.8.0 version or the read-only default; the ASCII rule now matches the
+  shipped code.
+- **Call-level ceilings restored as per-child defaults (Q102 = B)**: `maxTokens` and
+  `maxCostUsd` are accepted on the `agent()` call as the per-child default for every step
+  (`step > call > agent > global`, symmetric with `model` per Q95). The session ceiling
+  (`--agent-max-tokens` / `--agent-max-cost-usd`) remains the total; every child's
+  effective ceiling is clamped to the session remainder, so a child can only tighten, never
+  exceed it. Pinned by `tests/fork-q102.test.ts`.
+
 ## [1.0.0] — 2026-12-20
 
 ### First stable release

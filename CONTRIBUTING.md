@@ -49,8 +49,9 @@ If no test covers a change yet, say so and name the command you could not run.
 ## Style
 
 - Zero runtime dependencies. A new dependency needs a decision-log row first.
-- ASCII only in code and comments. Prose in `README.md` and `CHANGELOG.md` may use
-  typographic punctuation.
+- Prose in `README.md` and `CHANGELOG.md` may use typographic punctuation. `src/` and
+  `tests/` stay ASCII except the launch-widget display glyphs (`agent · …`, `▸ …`, `✓ …`);
+  a header-comment em-dash is the only other tolerated non-ASCII.
 - No timers without work.
 - Namespaced public names; no bare globals.
 - The harness is the house pattern: one process, a results table, non-zero exit on

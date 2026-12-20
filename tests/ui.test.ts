@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, createConversationStore, renderCallText, renderResultText, renderStepEntryText, stepPreview, type BriefDetails, type StepEntry } from "../src/ui.ts";
+import { agentsListing, buildCatalog, renderCallText, renderResultText, renderStepEntryText, stepPreview, type BriefDetails, type StepEntry } from "../src/ui.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
   return {
@@ -161,38 +161,6 @@ describe("buildCatalog (Q75)", () => {
     ]);
     expect(catalog).toContain("reviewer  Review code and outputs; tools: read");
     expect(catalog).not.toContain("outputs.;");
-  });
-});
-
-describe("createConversationStore", () => {
-  it("returns the most recent run for a label", () => {
-    const store = createConversationStore();
-    store.add({ label: "a", text: "first", at: 1 });
-    store.add({ label: "a", text: "second", at: 2 });
-    expect(store.get("a")?.text).toBe("second");
-  });
-
-  it("evicts the oldest once the limit is reached", () => {
-    const store = createConversationStore(2);
-    store.add({ label: "a", text: "1", at: 1 });
-    store.add({ label: "b", text: "2", at: 2 });
-    store.add({ label: "c", text: "3", at: 3 });
-    expect(store.list().map((run) => run.label)).toEqual(["b", "c"]);
-    expect(store.get("a")).toBeUndefined();
-  });
-
-  it("returns a copy from list(), so a caller cannot mutate the store", () => {
-    const store = createConversationStore();
-    store.add({ label: "a", text: "1", at: 1 });
-    store.list().push({ label: "b", text: "2", at: 2 });
-    expect(store.list()).toHaveLength(1);
-  });
-
-  it("clears", () => {
-    const store = createConversationStore();
-    store.add({ label: "a", text: "1", at: 1 });
-    store.clear();
-    expect(store.list()).toEqual([]);
   });
 });
 

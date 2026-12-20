@@ -3,7 +3,8 @@
 Brief an isolated agent, get a bounded digest back — with an optional hard cost ceiling.
 
 `pi-agent-brief` is a Pi extension that delegates work to isolated Pi sessions and returns
-a bounded, costed result. It exposes **one tool, `agent`**, with three modes:
+a bounded, costed result. It exposes one delegation tool, `agent`, plus `agent-result` for
+background jobs. `agent` has three modes:
 
 - `task` — one child session runs one task
 - `tasks` — up to 8 independent tasks, four at a time by default
@@ -27,8 +28,8 @@ pi -ne -e ./index.ts   # loads the checkout in a throwaway session
 `-ne` skips extension discovery, so an installed copy of this package cannot conflict with
 the checkout. Once published: `pi install npm:pi-agent-brief`.
 
-The extension registers the `agent` tool, the `/agents` command and the `/agent-cancel`
-command. Two flags control the session budget; a third sets how many children run at once:
+The extension registers the `agent` and `agent-result` tools, the `/agents` command and
+the `/agent-cancel` command. Two flags control the session budget; a third sets how many children run at once:
 
 | Flag | Meaning | Default |
 |---|---|---|
@@ -71,8 +72,9 @@ agent({
   live in `.pi/agents/<name>.md` in the project, or in the global agent directory, and
   shadow a same-named shipped agent. List them with `/agents`. A child inherits the
   parent session's model and thinking level when neither the call, the step nor the agent
-  sets `model` or `thinking`; a shipped agent sets neither, so it runs on the model you
-  are already using unless you pass `model` on the call or on a step (Q95). The model sees
+  sets `model` or `thinking`. The shipped agents set no `model`, so a child runs on the
+  model you are already using unless you pass `model` on the call or on a step (Q95);
+  `scout` and `reviewer` do set `thinking` (`low` and `medium`). The model sees
   the full agent list in a `agent_catalog` system-prompt section
   (name, description, tools, default skills), so it can pick an agent without calling
   `/agents` first. Skills are listed natively by Pi's `<skills>` section; the catalog adds
@@ -86,10 +88,10 @@ agent({
   `tasks[]` call with workers runs sequentially. The call line marks the serialized steps
   with `*`. `writes` is `tasks`-only: a `chain` step rejects it, because `chain` is
   sequential by definition.
-- `skills` arms skills for the call: `skills: true` uses Pi's native loader (hints only),
-  `skills: [name]` injects "read `<path>` before starting" for each named skill, and
-  `skills: false` disables skills entirely. A per-call list unions with the agent's own
-  list. A manual skill (one the author marked `disable-model-invocation: true`) is armed
+- `skills` arms skills for the call: `skills: [name]` injects "read `<path>` before
+  starting" for each named skill. The call parameter is a list; the agent frontmatter
+  field is `true` (Pi's native loader, hints only), `[name]` (arm) or `false` (disable the
+  loader). A per-call list unions with the agent's own list. A manual skill (one the author marked `disable-model-invocation: true`) is armed
   only when the user's message names it. A `tasks[]`/`chain[]` step may carry its own
   `skills: [name]` list; the effective set for the step is the union of agent, call-level
   and step-level skills. So three agents can each bring their own skill in a single
@@ -106,14 +108,14 @@ agent({
   one for the review — without editing any agent file. This is explicit selection, not
   routing or fallback: the model is never substituted automatically, so the cost ceiling
   stays predictable.
-- `maxTokens` and `maxCostUsd` set a per-child ceiling; they layer over the agent's
-  `.md` values over the global constant (step > call > agent > global). A `tasks[]`/`chain[]`
-  step may carry its own `maxTokens`/`maxCostUsd`, giving that child its own isolated
-  ceiling (see "Per-child budget isolation"). The call-level value is **not a total for the
-  call**: every step gets that much, and the session ceiling is the total. Omit both and
-  the child is unlimited.
-- `timeoutMs` is a wall-clock checkpoint. When it fires, the child is asked to wrap up and
-  the session file survives so `resume` can point at it. There is **no default**: a run is
+- `maxTokens` and `maxCostUsd` set a per-child ceiling on the `agent()` call, layering over
+  the agent's `.md` value over the global constant (step > call > agent > global). A
+  `tasks[]`/`chain[]` step may carry its own `maxTokens`/`maxCostUsd`, giving that child its
+  own isolated ceiling (see "Per-child budget isolation"). The call-level value is the
+  per-child default for every step, not a total for the call: the session ceiling
+  (`--agent-max-tokens`) is the total. Omit both and the child is unlimited.
+- `timeoutMs` is a wall-clock checkpoint. When it fires, the child is aborted and the
+  session file survives so `resume` can point at it. There is **no default**: a run is
   bounded by its ceilings when set, by the model's context window, and by your abort, not
   by a clock, so a child that needs ten minutes gets ten minutes. Pass `timeoutMs` when you
   want a deadline.
@@ -128,7 +130,7 @@ agent({
   which step the path belongs to: steps before it are skipped, the step at it reopens the
   session, and steps after it start fresh. `resumedStepIndex` without `resume` is a load
   error, and an index outside the step range is rejected. The session budget stays shared,
-  so a resume cannot bypass the ceiling; the per-call budget is new.
+  so a resume cannot bypass the ceiling; the step's own budget is new.
 - `background: true` runs the call in the background: `agent` returns a `jobId` immediately
   without waiting, and `agent-result` collects the digest when ready. Use it for long
   exploration or review work that should not block the parent turn. While the job runs,
@@ -200,14 +202,14 @@ what the model reads**.
 Fields:
 
 - `label` — the step's display identity
-- `status` — `ok`, `timeout`, `aborted`, `denied`, `error`, or `refused`. `aborted` means
+- `status` — `ok`, `timeout`, `aborted`, or `error`. `aborted` means
   the run was stopped before it finished — by the budget ceiling or by the caller's abort;
   the body says which when the child had no final message
 - `tokens` / `maxTokens` — spend vs. ceiling for this call. `maxTokens` is the *effective*
   ceiling: when the session has less left than the per-call ceiling, it is clamped to what
   remains, so the number here is always the one that was enforced. With no ceiling, the
   envelope prints `tokens=N` and `structuredContent.maxTokens` is `null`
-- `over` — present only when the run went past `maxTokens`; the figure is how far past.
+- `over` — how far past `maxTokens` the run went; `0` when it did not.
   The ceiling is soft by one turn (see "Budget model"), so this is the
   documented overshoot made visible, not a ceiling that was ignored
 - `[budget] ...` — a second line naming why the budget ended the run, absent when the agent
@@ -224,17 +226,23 @@ The tool also carries `outputSchema`, so codemode scripts can branch on `status`
 parsing the envelope. For `tasks[]` and `chain[]`, `structuredContent` carries every step
 in `steps` and repeats the last step on top, so a script that reads only the top-level
 fields keeps working. While the call runs, each completed step is reported through the
-host's update channel, so the call line fills in as steps finish. Conversations are
-retained in memory (last 20 runs) so a digest that looks wrong can be re-checked — there
-is no `resume` viewer in v1.
+host's update channel, so the call line fills in as steps finish. The digest is not
+retained in memory; the child's session file holds the conversation, and there is no
+`resume` viewer in v1.
 
 ### Session spend
 
 When a session ceiling is set, it is checked against tokens *committed* — spent plus the
 worst case of steps still running — not spent alone. A `tasks[]` call therefore cannot
 breach the ceiling by starting four children before any of them reports usage: each step
-reserves its per-call ceiling, clamped to what is left, and the clamp is what `maxTokens`
-shows. With no session ceiling (the default), nothing is reserved and nothing is refused.
+reserves the child fixed cost (2 500 tokens), and its effective ceiling is clamped to what
+is left; the clamp is what `maxTokens` shows. With no session ceiling (the default), nothing
+is reserved and nothing is refused.
+
+The session total is durable: it is restored on `session_start` from the branch and shared
+by every foreground call and background job in the session, so a second call is clamped to
+what remains and an over-ceiling session refuses to start (Q37). It is the total for the
+session, not a per-call limit.
 
 Each finished child's usage is also recorded with `pi.appendUsage` (kind `subagent`), so
 the host's own footer and `/session` totals count the children, not just the parent. The
@@ -281,12 +289,12 @@ are a load error, never ignored.
 | `model` | Exact `provider/modelId`; fuzzy resolution is out. Omitted: inherits the parent session's model. A call-level or step-level `model` overrides it (Q95). |
 | `thinking` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`. |
 | `prompt_mode` | `replace` (default) or `append` the system prompt. |
-| `extensions` | `true` (default) inherits MCP/extension tools; `false` or a list. |
+| `extensions` | `true` (default) inherits MCP/extension tools; `false` inherits none. A list is a load error in v1 (the host has no allowlist flag). |
 | `skills` | `true` (hints), `[name]` (arm, injects a read line) or `false`. |
 | `permissions` | Rule array, see "Permissions model". |
-| `max_cost_usd` | Per-call USD ceiling, see "Budget model". `max_tokens` is no longer a default in the shipped agents; set `maxTokens` on the call or step when a token ceiling is needed. |
+| `max_cost_usd` | Per-call USD ceiling, see "Budget model". `max_tokens` is no longer a default in the shipped agents; set `maxTokens` on the call or a step when a token ceiling is needed. |
 | `temperature` / `seed` | Forced on the provider payload via `before_provider_request`. |
-| `max_turns`, `inherit_context` | Not part of the load contract in v1 (Q45): an agent carrying either field is a load error, not a silent skip. |
+| `max_turns`, `inherit_context`, `isolated` | Not part of the load contract in v1 (Q45): an agent carrying any of these fields is a load error, not a silent skip. |
 
 ---
 
@@ -321,7 +329,8 @@ Ceilings have three levels:
 |---|---|---|
 | Global constant | `src/budget.ts` | lowest (unlimited) |
 | Agent `.md` | `max_cost_usd` frontmatter (`max_tokens` is no longer a default in shipped agents) | middle |
-| Per call / per step | `maxTokens`, `maxCostUsd` tool parameters | highest |
+| Per call | `maxTokens`, `maxCostUsd` tool parameters | middle-high |
+| Per step | `maxTokens`, `maxCostUsd` on a `tasks[]`/`chain[]` step | highest |
 
 Each field resolves independently: a call that sets only `maxTokens` still inherits the
 agent's `maxCostUsd`. A step's own `maxTokens`/`maxCostUsd` wins over the call-level value
@@ -362,15 +371,15 @@ agent({
 ```
 
 When a session ceiling is set, the session budget reserves only the child fixed cost
-(2 500 tokens) per concurrent step instead of the full per-call ceiling, so 4 children can
-start simultaneously with only 10 000 reserved. Each child is independently capped at its
-own ceiling — a runaway child cannot drain the session budget or block siblings from
-starting.
+(2 500 tokens) per concurrent step instead of reserving each child's own ceiling, so
+4 children can start simultaneously with only 10 000 reserved. Each child is independently
+capped at its own ceiling — a runaway child cannot drain the session budget or block
+siblings from starting.
 
-The call-level `maxTokens` is the default for *each* child, not a total that the steps
-share. To give four children 4 000 each, pass `maxTokens: 4000` once; to give them
-different ceilings, set `maxTokens` on each step. The session ceiling
-(`--agent-max-tokens`, unlimited by default) is the total.
+The call-level `maxTokens` is the ceiling for *each* child, not a total that the steps
+share. A step's own `maxTokens` wins over it. To give four children 4 000 each, set
+`maxTokens: 4000` once on the call; to give them different ceilings, set a different value
+on each step. The session ceiling (`--agent-max-tokens`, unlimited by default) is the total.
 
 ---
 
@@ -452,4 +461,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-20, version 0.8.0.*
+*Last updated: 2026-12-20, version 1.0.1.*

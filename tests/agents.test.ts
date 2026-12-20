@@ -74,6 +74,17 @@ describe("parseAgentFile", () => {
     expect(result).toEqual({ error: '"inherit_context" is not supported in v1' });
   });
 
+  it("rejects isolated with its own message instead of silently ignoring it", () => {
+    const result = parseAgentFile(
+      "/x/a.md",
+      "---\ndescription: d\nisolated: true\n---\nbody\n",
+      "global",
+    );
+    expect(result).toEqual({
+      error: '"isolated" is not supported in v1; use tools, extensions and skills to scope a child',
+    });
+  });
+
   it("rejects a missing description", () => {
     const result = parseAgentFile("/x/a.md", "---\ntools: read\n---\nbody\n", "global");
     expect(result).toEqual({ error: 'missing "description"' });
@@ -121,7 +132,7 @@ describe("parseAgentFile", () => {
     expect("agent" in result && result.agent.tools).toEqual([]);
   });
 
-  it("maps extensions and skills to true, false, or an allowlist", () => {
+  it("maps extensions to true or false, and skills to true, false, or an allowlist", () => {
     const inherited = parseAgentFile("/x/a.md", "---\ndescription: d\n---\nbody\n", "global");
     const off = parseAgentFile(
       "/x/a.md",
@@ -130,13 +141,24 @@ describe("parseAgentFile", () => {
     );
     const listed = parseAgentFile(
       "/x/a.md",
-      "---\ndescription: d\nextensions: mcp__github\nskills: sec-audit, review\n---\nbody\n",
+      "---\ndescription: d\nextensions: true\nskills: sec-audit, review\n---\nbody\n",
       "global",
     );
     expect("agent" in inherited && inherited.agent.extensions).toBe(true);
     expect("agent" in off && off.agent.extensions).toBe(false);
-    expect("agent" in listed && listed.agent.extensions).toEqual(["mcp__github"]);
+    expect("agent" in listed && listed.agent.extensions).toBe(true);
     expect("agent" in listed && listed.agent.skills).toEqual(["sec-audit", "review"]);
+  });
+
+  it("rejects an extensions list, which the host cannot enforce", () => {
+    const result = parseAgentFile(
+      "/x/a.md",
+      "---\ndescription: d\nextensions: mcp__github\n---\nbody\n",
+      "global",
+    );
+    expect(result).toEqual({
+      error: '"extensions" must be true or false; a list is not supported in v1',
+    });
   });
 
   it("rejects effect: ask in a permission rule", () => {

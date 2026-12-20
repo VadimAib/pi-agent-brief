@@ -277,11 +277,21 @@ export function planBrief(
     plan.skills = skills;
   }
 
-  // maxTokens / maxCostUsd are rejected on the agent call itself. They can only be set via
-  // the host CLI flags (agent-max-tokens, agent-max-cost-usd), so agents cannot impose an
-  // unauthorized ceiling. Per-step ceilings remain on tasks[]/chain[] entries (Q78).
-  if (args.maxTokens !== undefined || args.maxCostUsd !== undefined) {
-    return { error: '"maxTokens" and "maxCostUsd" are not accepted on agent(); set them via the agent-max-tokens / agent-max-cost-usd flags instead' };
+  // A call-level ceiling is the per-child default for every step; a step's own
+  // `maxTokens`/`maxCostUsd` wins over it (Q78). The session ceiling
+  // (--agent-max-tokens / --agent-max-cost-usd) remains the total and is outside the
+  // model's control: every child's effective ceiling is clamped to the session remainder,
+  // so a child can only tighten, never exceed the total.
+  if (args.maxTokens !== undefined) {
+    const maxTokens = positiveInt(args.maxTokens);
+    if (maxTokens === undefined) return { error: '"maxTokens" must be a positive integer' };
+    plan.maxTokens = maxTokens;
+  }
+
+  if (args.maxCostUsd !== undefined) {
+    const maxCostUsd = nonNegative(args.maxCostUsd);
+    if (maxCostUsd === undefined) return { error: '"maxCostUsd" must be a non-negative number' };
+    plan.maxCostUsd = maxCostUsd;
   }
 
   // A call-level model is the default for every step; a step's own `model` wins (Q95).
@@ -333,14 +343,24 @@ export interface DispatchDeps {
   cwd: string;
   /** Per-session ceiling. */
   sessionLimits: BudgetScope;
+  /**
+   * The shared session accumulator. One object per parent session, restored from the
+   * branch on `session_start`, so a second call cannot reset the ceiling and a background
+   * job and a foreground call count against the same total (Q32/Q37/Q65). Omitted in
+   * tests and the harness, where each call starts from zero.
+   */
+  sessionCounter?: SessionCounter;
   /** Concurrency limit for `tasks[]`; defaults to `MAX_CONCURRENT`. Bounded by `MAX_STEPS`. */
   maxConcurrent?: number;
   resolveAgent(name: string): AgentConfig | undefined;
   /** Pointer lines for the skills armed on this step. */
   skillPointers(agent: AgentConfig, callSkills: readonly string[] | undefined): string[];
+  /** True when the child must start with `--no-skills` (agent `skills: false`). */
+  noSkills?(agent: AgentConfig, callSkills: readonly string[] | undefined): boolean;
   /** A fresh client per step: every step is its own child process. `model` is the
-   *  effective model for that step (step > call > agent > parent, Q95). */
-  createClient(agent: AgentConfig, model?: string): ChildClient;
+   *  effective model for that step (step > call > agent > parent, Q95). `noSkills`
+   *  disables the child's skill loader. */
+  createClient(agent: AgentConfig, model?: string, noSkills?: boolean): ChildClient;
   runChild(request: RunRequest): Promise<RunOutcome>;
   /**
    * The caller's abort signal, forwarded to every child (Q76). With no wall-clock ceiling by
@@ -358,6 +378,8 @@ export interface ExecutionResult {
   outcomes: BriefOutcome[];
   /** Set when the session budget refused a step before it started. */
   refused?: string;
+  /** The cumulative session spend after this call, so the caller can persist it. */
+  sessionState: BudgetState;
 }
 
 function toOutcome(
@@ -441,12 +463,18 @@ async function withReservation<T>(
 export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<ExecutionResult> {
   const outcomes: BriefOutcome[] = [];
 
-  /** Session-level spend: the sum of tokens from all finished steps.
-   *  Kept separate from each child's own counter so a `tasks[]`/`chain[]` step cannot
-   *  spend another child's budget (individual counters per child). */
-  let sessionSpend = emptyBudget();
-  /** Tokens reserved by in-flight steps that have not reported usage yet. */
-  let sessionReserved = 0;
+  /**
+   * Session-level spend: the sum of tokens from every finished step, across every call.
+   * Shared through `deps.sessionCounter` so a second call cannot reset the ceiling and a
+   * background job and a foreground call count against the same total (Q32/Q37/Q65).
+   * Kept separate from each child's own counter so a `tasks[]`/`chain[]` step cannot spend
+   * another child's budget (individual counters per child).
+   */
+  const sessionCounter: SessionCounter = deps.sessionCounter ?? { state: emptyBudget(), reserved: 0 };
+  const sessionSpend = sessionCounter.state;
+  /** The shared reservation counter, defaulted once so every read is a number. */
+  const reserved = (): number => sessionCounter.reserved ?? 0;
+  if (sessionCounter.reserved === undefined) sessionCounter.reserved = 0;
 
   const runStep = async (step: AgentStep, task: string, index: number): Promise<BriefOutcome | { refused: string }> => {
     const agent = deps.resolveAgent(step.agent);
@@ -483,10 +511,10 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
     // counts tokens committed to in-flight steps (Q70). This step's own reservation is
     // added after the check, matching the old behavior where all parallel steps saw the
     // same pre-reservation state (their own reservation didn't shrink their own ceiling).
-    const verdict = checkSessionBudget(sessionSpend, deps.sessionLimits, sessionReserved);
+    const verdict = checkSessionBudget(sessionSpend, deps.sessionLimits, reserved());
     if (!verdict.allowed) return { refused: verdict.reason! };
 
-    const remaining = deps.sessionLimits.maxTokens - sessionSpend.tokens - sessionReserved;
+    const remaining = deps.sessionLimits.maxTokens - sessionSpend.tokens - reserved();
     if (remaining < CHILD_FIXED_COST_TOKENS) {
       return {
         refused: `session budget exhausted: ${remaining} tokens left, below the ${CHILD_FIXED_COST_TOKENS}-token child fixed cost (${MAX_TOKENS_FLAG}); refusing to start`,
@@ -495,7 +523,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
 
     // Now reserve this step's fixed cost so concurrent siblings see it and cannot all
     // pass the same pre-check. The reservation is released after the step finishes.
-    sessionReserved += CHILD_FIXED_COST_TOKENS;
+    sessionCounter.reserved = reserved() + CHILD_FIXED_COST_TOKENS;
 
     // The child's own enforcement ceiling: its limit clamped to what the session has left.
     // The *reservation* is only the child fixed cost (Q78) — siblings are not blocked from
@@ -511,7 +539,12 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       // The effective model for this step: step > call > agent > parent (Q95). The agent
       // and parent layers are resolved inside `createClient`; this is the explicit layer.
       const effectiveModel = step.model ?? plan.model;
-      const client = deps.createClient(agent, effectiveModel);
+      // Effective skills for this step: union of call-level and step-level (agent-level
+      // is unioned inside planSkills via deps.skillPointers) (Q67).
+      const callSkills =
+        step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills);
+      const noSkills = deps.noSkills?.(agent, callSkills) ?? false;
+      const client = deps.createClient(agent, effectiveModel, noSkills);
       return await deps.runChild({
         agent,
         task,
@@ -525,12 +558,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
         ...(plan.context === undefined ? {} : { context: plan.context }),
         ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
         client,
-        // Effective skills for this step: union of call-level and step-level (agent-level
-        // is unioned inside planSkills via deps.skillPointers) (Q67).
-        skillPointers: deps.skillPointers(
-          agent,
-          step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills),
-        ),
+        skillPointers: deps.skillPointers(agent, callSkills),
       });
     };
 
@@ -552,9 +580,14 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
     });
 
     // Release this step's reservation and fold its spend into the session total.
-    sessionReserved -= CHILD_FIXED_COST_TOKENS;
+    sessionCounter.reserved = reserved() - CHILD_FIXED_COST_TOKENS;
     sessionSpend.tokens += run.tokens;
-    if (run.cost !== undefined) {
+    sessionSpend.turns += 1;
+    if (run.cost === undefined) {
+      // One child without a usable cost makes the session total unknown, not a partial sum.
+      sessionSpend.cost = undefined;
+      sessionSpend.costBasis = "unavailable";
+    } else if (sessionSpend.costBasis !== "unavailable") {
       sessionSpend.cost = (sessionSpend.cost ?? 0) + run.cost;
     }
 
@@ -566,7 +599,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       // `left=Infinity`, which is noise, not a number (Q84).
       deps.sessionLimits.maxTokens === UNLIMITED
         ? undefined
-        : Math.max(0, deps.sessionLimits.maxTokens - sessionSpend.tokens - sessionReserved),
+        : Math.max(0, deps.sessionLimits.maxTokens - sessionSpend.tokens - reserved()),
     );
   };
 
@@ -579,7 +612,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       if (index < startIndex) continue;
       const task = previous === "" ? step.task : `${step.task}\n\nPrevious step output:\n${previous}`;
       const result = await runStep(step, task, index);
-      if ("refused" in result) return { outcomes, refused: result.refused };
+      if ("refused" in result) return { outcomes, refused: result.refused, sessionState: sessionSpend };
       outcomes.push(result);
       deps.onStep?.(result, outcomes.length - 1, plan.steps.length);
       previous = result.text;
@@ -587,7 +620,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       // nobody is waiting for (Q76).
       if (deps.signal?.aborted === true) break;
     }
-    return { outcomes };
+    return { outcomes, sessionState: sessionSpend };
   }
 
   const startIndex = plan.resumedStepIndex ?? 0;
@@ -600,10 +633,10 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
     return result;
   });
   for (const result of results) {
-    if ("refused" in result) return { outcomes, refused: result.refused };
+    if ("refused" in result) return { outcomes, refused: result.refused, sessionState: sessionSpend };
     outcomes.push(result);
   }
-  return { outcomes };
+  return { outcomes, sessionState: sessionSpend };
 }
 
 /** Union of two optional string arrays, deduped. Returns `undefined` when both are absent. */

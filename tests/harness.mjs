@@ -140,21 +140,23 @@ function skill(name, manual = false) {
 }
 
 /** Build dispatch deps. `clients` is a queue of fakes, one per step. */
-function deps({ agents = [agent("worker")], clients = [], sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent, signal, runChildOverride, clientModels } = {}) {
+function deps({ agents = [agent("worker")], clients = [], sessionLimits = { maxTokens: 1_000_000 }, skillPointers = () => [], maxConcurrent, signal, runChildOverride, clientModels, sessionCounter, noSkills, createClient } = {}) {
   let index = 0;
   return {
     cwd: "/project",
     sessionLimits,
+    ...(sessionCounter === undefined ? {} : { sessionCounter }),
+    ...(noSkills === undefined ? {} : { noSkills }),
     ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
     ...(signal === undefined ? {} : { signal }),
     resolveAgent: (name) => agents.find((entry) => entry.name === name),
     skillPointers,
-    createClient: (_agent, model) => {
+    createClient: createClient ?? ((_agent, model) => {
       if (clientModels) clientModels.push(model);
       const next = clients[index] ?? fakeClient();
       index += 1;
       return next.client;
-    },
+    }),
     runChild: runChildOverride ?? runChild,
     now: () => 0,
   };
@@ -317,6 +319,23 @@ scenario("manual skill without a mention", async () => {
   equal(mentioned.armed, ["sec-audit"], "armed once mentioned");
 });
 
+scenario("skills: false disables the loader", async () => {
+  const seen = [];
+  const h = deps({
+    agents: [agent("worker", { skills: false })],
+    noSkills: (entry, callSkills) =>
+      entry.skills === false && (callSkills === undefined || callSkills.length === 0),
+    createClient: (_agent, _model, noSkills) => {
+      seen.push(noSkills);
+      return fakeClient().client;
+    },
+  });
+  const planned = planBrief({ task: "t" });
+  assert("plan" in planned, "planBrief rejected a valid call");
+  await executePlan(planned.plan, h);
+  equal(JSON.stringify(seen), JSON.stringify([true]), "noSkills forwarded to createClient");
+});
+
 scenario("empty tasks[]", async () => {
   const planned = planBrief({ tasks: [] });
   assert("error" in planned, "planBrief accepted an empty tasks[]");
@@ -412,14 +431,20 @@ scenario("session restore", async () => {
   assert("plan" in planned, "planBrief rejected a valid call");
 
   // The restored budget is 2M tokens, far above any per-child ceiling; use a tiny
-  // session ceiling so the step is refused before it starts (individual counters start at 0).
+  // session ceiling so the step is refused before it starts. The restored state must be
+  // handed to executePlan through the shared counter, not re-derived from zero.
   const result = await executePlan(
     planned.plan,
-    deps({ clients: [{ client, state }], sessionLimits: { maxTokens: 1000 } }),
+    deps({
+      clients: [{ client, state }],
+      sessionLimits: { maxTokens: 1000 },
+      sessionCounter: { state: restored.state, reserved: 0 },
+    }),
   );
   assert(result.refused !== undefined, "an exhausted session was allowed to start");
   includes(result.refused, "session budget exhausted", "refusal message");
   equal(state.starts, 0, "no child was spawned");
+  equal(result.sessionState.tokens, spent.tokens, "the restored spend is preserved");
 });
 
 scenario("writer serialization", async () => {
@@ -615,8 +640,8 @@ scenario("per-child budget isolation (Q78)", async () => {
     },
   });
   const planned = planBrief({
-    // Per-step ceilings (set on each task, not on the call — call-level ceilings are
-    // flag-only, Q84). Each child gets its own 150k ceiling.
+    // Per-step ceilings (set on each task; call-level ceilings are also accepted and
+    // layer as step > call > agent > global, Q78/Q102). Each child gets its own 150k ceiling.
     tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "worker", task: `t${i}`, label: `t${i}`, maxTokens: 150_000 })),
   });
   assert("plan" in planned, "planBrief rejected a valid tasks call");

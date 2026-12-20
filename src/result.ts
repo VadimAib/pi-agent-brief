@@ -15,15 +15,13 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-wo
 import { Type } from "typebox";
 import { UNLIMITED, ceilingOrNull, formatCost, formatTokens, type UsageTotals } from "./budget.ts";
 
-export type BriefStatus = "ok" | "timeout" | "aborted" | "denied" | "error" | "refused";
+export type BriefStatus = "ok" | "timeout" | "aborted" | "error";
 
 export const BRIEF_STATUSES: readonly BriefStatus[] = [
   "ok",
   "timeout",
   "aborted",
-  "denied",
   "error",
-  "refused",
 ];
 
 export interface BriefOutcome {
@@ -96,6 +94,33 @@ export const agentOutputSchema = Type.Object({
   ...stepFields,
   steps: Type.Optional(Type.Array(agentStepSchema)),
 });
+
+/** The lifecycle statuses a background job can report. */
+export const JOB_STATUSES = [
+  "accepted",
+  "running",
+  "completed",
+  "failed",
+  "interrupted",
+  "cancelled",
+] as const;
+
+export type JobStatus = (typeof JOB_STATUSES)[number];
+
+/**
+ * The shape of a job-status reply: `agent(background: true)` and every non-completed
+ * `agent-result` path. Kept separate from `agentOutputSchema` because those replies carry
+ * a `jobId` and a lifecycle status, not a step envelope.
+ */
+export const jobStatusSchema = Type.Object({
+  jobId: Type.String(),
+  status: Type.Union(JOB_STATUSES.map((status) => Type.Literal(status))),
+  error: Type.Optional(Type.String()),
+  sessionFile: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+});
+
+/** The `agent` and `agent-result` tools return either a step envelope or a job status. */
+export const agentToolOutputSchema = Type.Union([agentOutputSchema, jobStatusSchema]);
 
 export interface FormatOptions {
   maxLines?: number;

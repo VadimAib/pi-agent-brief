@@ -4,7 +4,17 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { agentOutputSchema, budgetLine, envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
+import { Value } from "typebox/value";
+import {
+  agentOutputSchema,
+  agentToolOutputSchema,
+  budgetLine,
+  envelopeLine,
+  formatResult,
+  JOB_STATUSES,
+  jobStatusSchema,
+  type BriefOutcome,
+} from "../src/result.ts";
 
 function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
   return {
@@ -151,9 +161,7 @@ describe("agentOutputSchema", () => {
       "ok",
       "timeout",
       "aborted",
-      "denied",
       "error",
-      "refused",
     ]);
   });
 
@@ -164,8 +172,24 @@ describe("agentOutputSchema", () => {
   });
 });
 
-describe("agentOutputSchema: steps (Q64)", () => {
-  it("declares an optional steps array of the same shape", () => {
+describe("agentToolOutputSchema: job replies", () => {
+  it("accepts a background start and every job lifecycle status", () => {
+    for (const status of JOB_STATUSES) {
+      expect(Value.Check(jobStatusSchema, { jobId: "agent-1", status })).toBe(true);
+    }
+  });
+
+  it("accepts either a step envelope or a job status", () => {
+    expect(Value.Check(agentToolOutputSchema, { jobId: "agent-1", status: "accepted" })).toBe(true);
+    expect(Value.Check(agentToolOutputSchema, formatResult(outcome()).structuredContent)).toBe(true);
+  });
+
+  it("does not accept a job reply as a step envelope", () => {
+    expect(Value.Check(agentOutputSchema, { jobId: "agent-1", status: "accepted" })).toBe(false);
+  });
+});
+
+describe("agentOutputSchema: steps (Q64)", () => {  it("declares an optional steps array of the same shape", () => {
     const steps = agentOutputSchema.properties.steps as { type: string; items: { properties: Record<string, unknown> } };
     expect(steps.type).toBe("array");
     expect(Object.keys(steps.items.properties)).toContain("label");

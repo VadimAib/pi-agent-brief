@@ -364,6 +364,24 @@ describe("Q85 — the parent counts the child's spend and can cancel a job", () 
     // Let the aborted run settle so the test does not leave a pending promise.
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
+
+  it("persists exactly one agent:budget record per foreground call (Q102)", async () => {
+    const made = await setup();
+    mocks.runChild.mockImplementation(async (request: RunRequest) => outcome(`done ${request.agent.name}`));
+
+    await made.tool().execute(
+      "call-1",
+      { tasks: [{ task: "a", label: "first" }, { task: "b", label: "second" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const budget = made.api.appendEntry.mock.calls.filter(
+      ([type]: [string]) => type === "agent:budget",
+    );
+    expect(budget).toHaveLength(1);
+  });
 });
 
 describe("F30 — background mode", () => {
@@ -415,6 +433,8 @@ describe("F30 — background mode", () => {
     const resultTool = tool("agent-result");
     const collected = await resultTool.execute("call-2", { jobId }, undefined, undefined, ctx);
     expect(collected.isError).toBeUndefined();
+    // The collected text is the same envelope + digest a foreground call returns.
+    expect(collected.content[0].text).toContain("tokens=");
     expect(collected.content[0].text).toContain("done");
 
     // Job is dropped after collection.
@@ -490,8 +510,13 @@ describe("F4 / F6 / F9 — features the source does not contain", () => {
     expect(srcFiles().some((text) => text.includes("Symbol.for("))).toBe(false);
   });
 
-  it("F9: no widget is registered", () => {
-    expect(srcFiles().some((text) => text.includes("registerWidget"))).toBe(false);
+  it("F9: the launch widget is the only fleet surface (Q87); the full fleet view is out", () => {
+    const src = srcFiles().join("\n");
+    // The launch rows are drawn through ctx.ui.setWidget under the agent-steps key.
+    expect(src).toContain('const STEP_WIDGET_KEY = "agent-steps"');
+    expect(src).toContain("setWidget");
+    // No separate fleet-view surface beyond the launch widget.
+    expect(src).not.toMatch(/fleet/i);
   });
 
   it("F4: no sandbox is implemented", () => {

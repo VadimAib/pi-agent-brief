@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`pi-agent-brief` is pre-1.0 (`0.8.0`). Only the latest published version is supported.
+`pi-agent-brief` is `1.0.1`. Only the latest published version is supported.
 
 ## Reporting a vulnerability
 
@@ -58,9 +58,9 @@ path (Esc) stops the child and preserves its session file for `resume`.
 ## Trust boundary
 
 The parent's `--tools` list and the agent's `permissions` are a filter, not a jail. A
-rule set that allows `bash` without a command pattern allows every command. The shipped
-agents are read-only by default; a custom agent that grants `write`, `edit` or `bash`
-inherits the user's full filesystem access.
+rule set that allows `bash` without a command pattern allows every command. The read-only
+shipped agents (`scout`, `reviewer`) stay inside their tools; `worker` is general-purpose
+and its child inherits the user's full filesystem access.
 
 `resume` reopens a session file: the rules are re-applied for the new agent, but the
 restored conversation may contain results produced under a different agent's rules.

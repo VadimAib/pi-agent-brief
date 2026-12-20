@@ -53,7 +53,7 @@ describe("envelope: the text and the TUI header agree", () => {
   });
 
   it("agrees on every status", () => {
-    for (const status of ["ok", "timeout", "aborted", "denied", "error", "refused"] as const) {
+    for (const status of ["ok", "timeout", "aborted", "error"] as const) {
       const value = outcome({ status });
       expect(renderResultText(detailsOf(value), false)).toBe(envelopeLine(value));
     }

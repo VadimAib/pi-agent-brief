@@ -204,46 +204,6 @@ export function buildCatalog(agents: readonly AgentConfig[]): string {
   ].join("\n");
 }
 
-export interface RetainedRun {
-  label: string;
-  text: string;
-  at: number;
-}
-
-export interface ConversationStore {
-  add(run: RetainedRun): void;
-  get(label: string): RetainedRun | undefined;
-  list(): RetainedRun[];
-  clear(): void;
-}
-
-/**
- * In-memory retention of the last few child conversations (Q19). There is no `resume` in
- * v1, so this is the only way to check a digest that looks wrong. Bounded, because an
- * unbounded store in a long session is a leak.
- */
-export function createConversationStore(limit = 20): ConversationStore {
-  const runs: RetainedRun[] = [];
-  return {
-    add(run: RetainedRun): void {
-      runs.push(run);
-      while (runs.length > limit) runs.shift();
-    },
-    get(label: string): RetainedRun | undefined {
-      for (let index = runs.length - 1; index >= 0; index -= 1) {
-        if (runs[index]!.label === label) return runs[index];
-      }
-      return undefined;
-    },
-    list(): RetainedRun[] {
-      return [...runs];
-    },
-    clear(): void {
-      runs.length = 0;
-    },
-  };
-}
-
 /** `renderCall` for the tool definition. */
 export function renderCall(
   args: CallArgs,

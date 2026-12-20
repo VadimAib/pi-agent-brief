@@ -36,10 +36,12 @@ export interface AgentConfig {
   model?: string;
   thinking?: ThinkingLevel;
   promptMode: PromptMode;
-  extensions: InheritField;
+  /** `true` inherits every discovered extension, `false` inherits none. A list is not
+   *  supported in v1: the host has no extension allowlist flag, so a list would be a
+   *  silent no-op. */
+  extensions: boolean;
   skills: InheritField;
   disallowedTools?: string[];
-  isolated?: boolean;
   permissions?: PermissionRule[];
   maxTokens?: number;
   maxCostUsd?: number;
@@ -71,7 +73,6 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "extensions",
   "skills",
   "disallowed_tools",
-  "isolated",
   "permissions",
   "max_tokens",
   "max_cost_usd",
@@ -87,6 +88,7 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
 const REJECTED_FIELDS: Record<string, string> = {
   max_turns: '"max_turns" is not supported in v1; the token and cost ceilings replace the turn limit',
   inherit_context: '"inherit_context" is not supported in v1',
+  isolated: '"isolated" is not supported in v1; use tools, extensions and skills to scope a child',
 };
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
@@ -119,10 +121,6 @@ function list(value: unknown): string[] | undefined {
   return items;
 }
 
-function bool(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
-}
-
 function int(value: unknown, min: number): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= min ? value : undefined;
 }
@@ -133,12 +131,23 @@ function num(value: unknown, min: number, max: number): number | undefined {
     : undefined;
 }
 
-/** `true` inherits everything, `false` inherits nothing, a list is an allowlist. */
+/** `skills`: `true` inherits everything, `false` inherits nothing, a list is an allowlist. */
 function inherit(value: unknown): InheritField {
   if (value === undefined || value === null || value === true) return true;
   if (value === false) return false;
   const items = list(value);
   return items && items.length > 0 ? items : false;
+}
+
+/**
+ * `extensions` is boolean only in v1. The host exposes `--no-extensions` and
+ * `--extension <path>`, but no allowlist flag, so a list cannot be enforced; accepting it
+ * would be the silent skip the load contract forbids.
+ */
+function extensionsField(value: unknown): boolean | { error: string } {
+  if (value === undefined || value === null || value === true) return true;
+  if (value === false) return false;
+  return { error: '"extensions" must be true or false; a list is not supported in v1' };
 }
 
 /**
@@ -215,11 +224,14 @@ export function parseAgentFile(
     return { error: `"seed" must be a non-negative integer` };
   }
 
+  const extensions = extensionsField(frontmatter.extensions);
+  if (typeof extensions === "object") return { error: extensions.error };
+
   const agent: AgentConfig = {
     name,
     description,
     promptMode: promptModeRaw === "append" ? "append" : "replace",
-    extensions: inherit(frontmatter.extensions),
+    extensions,
     skills: inherit(frontmatter.skills),
     systemPrompt: body.trim(),
     source,
@@ -236,9 +248,6 @@ export function parseAgentFile(
 
   const disallowedTools = list(frontmatter.disallowed_tools);
   if (disallowedTools !== undefined) agent.disallowedTools = disallowedTools;
-
-  const isolated = bool(frontmatter.isolated);
-  if (isolated !== undefined) agent.isolated = isolated;
 
   if (permissions !== undefined) agent.permissions = permissions;
 

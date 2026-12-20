@@ -200,6 +200,11 @@ describe("buildArgs", () => {
   it("omits --thinking when neither the agent nor the parent sets one", () => {
     expect(buildArgs(agent())).not.toContain("--thinking");
   });
+
+  it("passes --no-skills when the agent disables skills", () => {
+    const args = buildArgs(agent({ systemPrompt: "" }), undefined, undefined, false, true);
+    expect(args).toEqual(["--no-skills"]);
+  });
 });
 
 describe("splitModel", () => {
