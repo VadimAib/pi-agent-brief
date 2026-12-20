@@ -2,6 +2,12 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.2] — 2026-12-20
+
+
+Republish after npm rejected `1.0.1` (version already exists in the registry). No code change from `1.0.1`; only the version field in `package.json` was bumped so the package can be published under a new version.
+
+
 ## [1.0.1] — 2026-12-20
 
 Post-1.0.0 fixes from the full re-check of the declared surface.
