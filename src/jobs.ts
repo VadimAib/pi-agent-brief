@@ -28,6 +28,12 @@ export interface BriefJob {
   label?: string;
   tokens?: number;
   cost?: number;
+  /** When the job started and ended, so the report can name its duration (Q107). */
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+  /** Set once the digest reached the model, so a job is reported at most once (Q108). */
+  reported?: boolean;
   /** Present while the job runs: `agent-result({ cancel: true })` aborts through it (Q77). */
   controller?: AbortController;
   /** The step labels this job owns, so a cancel clears only its widget rows (Q87). */
@@ -75,6 +81,23 @@ export function jobsSize(): number {
   return jobs.size;
 }
 
+/**
+ * The finished jobs whose digest has not reached the model yet, marked reported (Q108).
+ * Only `completed` and `failed` jobs wake the session: a cancelled job is one the human
+ * stopped (they know), and an `interrupted` job has no digest to hand back (Q72).
+ * The id travels with the job because the map key is not part of the value.
+ */
+export function takeUnreported(): Array<{ jobId: string; job: BriefJob }> {
+  const ready: Array<{ jobId: string; job: BriefJob }> = [];
+  for (const [jobId, job] of jobs.entries()) {
+    if (job.reported === true) continue;
+    if (job.status !== "completed" && job.status !== "failed") continue;
+    job.reported = true;
+    ready.push({ jobId, job });
+  }
+  return ready;
+}
+
 export function deleteOldestJob(): void {
   const oldest = jobs.keys().next().value;
   if (oldest !== undefined) jobs.delete(oldest);
@@ -93,6 +116,7 @@ export function restoreJobs(
     label?: string;
     tokens?: number;
     cost?: number;
+    durationMs?: number;
     error?: string;
   }[],
 ): void {
@@ -101,10 +125,14 @@ export function restoreJobs(
     jobs.set(record.jobId, {
       status,
       steps: [],
+      // A restored job has no digest to hand back, so it must never wake the session (Q108).
+      // `agent-result` still reports its metadata and session path (Q72).
+      reported: true,
       ...(record.sessionFile === undefined ? {} : { sessionFile: record.sessionFile }),
       ...(record.label === undefined ? {} : { label: record.label }),
       ...(record.tokens === undefined ? {} : { tokens: record.tokens }),
       ...(record.cost === undefined ? {} : { cost: record.cost }),
+      ...(record.durationMs === undefined ? {} : { durationMs: record.durationMs }),
       ...(record.error === undefined ? {} : { error: record.error }),
     });
   }

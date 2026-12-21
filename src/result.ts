@@ -27,6 +27,8 @@ export const BRIEF_STATUSES: readonly BriefStatus[] = [
 export interface BriefOutcome {
   label: string;
   status: BriefStatus;
+  /** Wall-clock time this child took, in milliseconds (Q107). Absent when it never ran. */
+  durationMs?: number;
   tokens: number;
   /** The effective ceiling, or `Infinity` when the run was unlimited (Q84). */
   maxTokens: number;
@@ -52,6 +54,8 @@ export interface BriefOutcome {
 export interface BriefStructured {
   label: string;
   status: BriefStatus;
+  /** Wall-clock time this child took, in milliseconds; `null` when it never ran (Q107). */
+  durationMs?: number | null;
   tokens: number;
   /** The effective ceiling, or `null` when the run was unlimited (Q84). */
   maxTokens: number | null;
@@ -90,6 +94,7 @@ export interface BriefDetails extends BriefStructured {
 const stepFields = {
   label: Type.String(),
   status: Type.Union(BRIEF_STATUSES.map((status) => Type.Literal(status))),
+  durationMs: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
   tokens: Type.Number(),
   maxTokens: Type.Union([Type.Number(), Type.Null()]),
   cost: Type.Union([Type.Number(), Type.Null()]),
@@ -147,6 +152,19 @@ export interface FormattedResult {
   structuredContent: BriefStructured;
 }
 
+/**
+ * A human duration: `12s`, `1m05s`, `1h02m`. Rounded to the nearest second, never negative.
+ * The envelope prints it as `dur=12s`, so a reader can tell a fast run from a stalled one
+ * without a second call (Q107).
+ */
+export function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m${String(seconds % 60).padStart(2, "0")}s`;
+  return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, "0")}m`;
+}
+
 /** One line, positional, stable. Every field is labelled so a missing one is visible. */
 export function envelopeLine(outcome: BriefOutcome): string {
   const context =
@@ -169,7 +187,10 @@ export function envelopeLine(outcome: BriefOutcome): string {
     typeof outcome.maxTokens === "number" && Number.isFinite(outcome.maxTokens)
       ? outcome.maxTokens
       : UNLIMITED;
-  return `[${outcome.label ?? "?"} ${outcome.status ?? "?"} ${formatTokens(tokens, maxTokens)}${over}${left} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
+  // Elapsed time sits right after the status, so the first two fields answer "who, and how
+  // long" before the token arithmetic (Q107).
+  const duration = outcome.durationMs === undefined ? "" : ` dur=${formatDuration(outcome.durationMs)}`;
+  return `[${outcome.label ?? "?"} ${outcome.status ?? "?"}${duration} ${formatTokens(tokens, maxTokens)}${over}${left} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
 }
 
 /**
@@ -211,6 +232,7 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
     structuredContent: {
       label: outcome.label,
       status: outcome.status,
+      durationMs: outcome.durationMs ?? null,
       tokens: outcome.tokens,
       maxTokens: ceilingOrNull(outcome.maxTokens),
       cost: outcome.cost ?? null,

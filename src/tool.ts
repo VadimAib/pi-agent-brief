@@ -404,6 +404,7 @@ function toOutcome(
   return {
     label: step.label,
     status: run.status,
+    durationMs: run.durationMs,
     tokens: run.tokens,
     maxTokens,
     cost: run.cost,

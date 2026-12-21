@@ -112,6 +112,8 @@ export interface JobRecord {
   label?: string;
   tokens?: number;
   cost?: number;
+  /** Wall-clock time the job took, so a restored job can still report it (Q107). */
+  durationMs?: number;
   sessionFile?: string;
   error?: string;
   at: number;
@@ -140,6 +142,7 @@ export function readJobRecords(entries: readonly CustomEntryLike[]): JobRecord[]
       ...(typeof record.label === "string" ? { label: record.label } : {}),
       ...(typeof record.tokens === "number" ? { tokens: record.tokens } : {}),
       ...(typeof record.cost === "number" ? { cost: record.cost } : {}),
+      ...(typeof record.durationMs === "number" ? { durationMs: record.durationMs } : {}),
       ...(typeof record.sessionFile === "string" ? { sessionFile: record.sessionFile } : {}),
       ...(typeof record.error === "string" ? { error: record.error } : {}),
     });

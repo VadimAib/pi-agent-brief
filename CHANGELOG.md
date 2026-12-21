@@ -2,6 +2,31 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.7] — 2026-12-21
+
+### Added
+- **A finished background job wakes the session with its digest (Q108).** Background mode
+  returned a `jobId` and nothing else, so the main session could only learn that a child
+  had finished by polling `agent-result`. A live run polled in a loop, spent tokens
+  re-checking work nobody asked it to re-check, and blocked the human from typing a new
+  request until the loop guard fired. When a job settles, the extension now calls
+  `pi.sendMessage` with the digest `agent-result` would return, a header naming the job and
+  its duration, and `triggerTurn: true`. The human sees the report in the transcript; the
+  model reads it without a tool call. After an abort the digest lands in the context with
+  `triggerTurn: false`, so it costs no turn. Jobs that finish together are debounced into
+  one message; a cancelled job never wakes.
+- **Elapsed time is a first-class figure (Q107).** Every envelope now carries `dur=12s`
+  right after the status, `structuredContent.durationMs` carries the milliseconds, and the
+  live widget shows elapsed time on running rows too. A run that has been going for two
+  minutes looks different from one that started a second ago.
+
+### Changed
+- **`agent-result` is no longer the collection path.** Its description now says the model is
+  woken automatically and must not poll. The tool stays for programmatic callers, for
+  re-reading a digest, and for `cancel: true`.
+- **The `agent` tool description and prompt guidelines say "do not poll".** The background
+  return text names the wake-up, so the instruction is where the model reads it.
+
 ## [1.0.6] — 2026-12-21
 
 ### Added

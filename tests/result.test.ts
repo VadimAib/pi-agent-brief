@@ -10,6 +10,7 @@ import {
   agentToolOutputSchema,
   budgetLine,
   envelopeLine,
+  formatDuration,
   formatResult,
   JOB_STATUSES,
   jobStatusSchema,
@@ -30,11 +31,37 @@ function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
   };
 }
 
+describe("formatDuration (Q107)", () => {
+  it("prints seconds under a minute", () => {
+    expect(formatDuration(0)).toBe("0s");
+    expect(formatDuration(12_400)).toBe("12s");
+  });
+
+  it("prints minutes and hours", () => {
+    expect(formatDuration(59_600)).toBe("1m00s");
+    expect(formatDuration(65_000)).toBe("1m05s");
+    expect(formatDuration(3_600_000)).toBe("1h00m");
+    expect(formatDuration(3_930_000)).toBe("1h05m");
+  });
+
+  it("never prints a negative duration", () => {
+    expect(formatDuration(-5)).toBe("0s");
+  });
+});
+
 describe("envelopeLine", () => {
   it("labels every field, so a missing one is visible", () => {
     expect(envelopeLine(outcome())).toBe(
       "[scout ok tokens=12400/150000 cost=$0.0123 ctx=8% session=/sessions/a.jsonl]",
     );
+  });
+
+  it("prints the elapsed time when the run reported one (Q107)", () => {
+    expect(envelopeLine(outcome({ durationMs: 12_400 }))).toContain("ok dur=12s tokens=");
+  });
+
+  it("omits dur= when the run never reported a duration", () => {
+    expect(envelopeLine(outcome())).not.toContain("dur=");
   });
 
   it("says cost=unavailable rather than printing a zero", () => {
@@ -120,6 +147,12 @@ describe("formatResult", () => {
     expect(JSON.parse(JSON.stringify(formatted.structuredContent))).toEqual(
       formatted.structuredContent,
     );
+  });
+
+  it("carries durationMs in structuredContent (Q107)", () => {
+    const formatted = formatResult(outcome({ durationMs: 12_400 }));
+    expect(formatted.structuredContent.durationMs).toBe(12_400);
+    expect(Value.Check(agentToolOutputSchema, formatted.structuredContent)).toBe(true);
   });
 
   it("reports truncation in structuredContent too", () => {

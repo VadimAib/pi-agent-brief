@@ -199,6 +199,7 @@ scenario("single", async () => {
   equal(result.outcomes[0].status, "ok", "status");
   equal(result.outcomes[0].text, "one digest", "text");
   equal(result.outcomes[0].tokens, 150, "tokens");
+  assert(typeof result.outcomes[0].durationMs === "number", "durationMs is a number (Q107)");
   equal(state.prompts, ["do one thing"], "prompt");
   equal(state.starts, 1, "starts");
   equal(state.stops, 1, "stops");

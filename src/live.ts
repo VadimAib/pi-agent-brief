@@ -13,7 +13,7 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BudgetScope } from "./budget.ts";
-import type { BriefOutcome } from "./result.ts";
+import { formatDuration, type BriefOutcome } from "./result.ts";
 
 /** One child's live state, populated by `onStepStart`/`onStepEnd`. */
 export interface ActiveStep {
@@ -153,9 +153,10 @@ export function startStepTicker(): void {
 
 /**
  * Draw the live step list: one row per child, running first. Running rows show the
- * label, agent and tokens spent so far (no time — the timer is suppressed until
- * completion, per Q104 priority #5). Done rows show elapsed time and tokens together:
- * `✓ label · Ns · M tokens`.
+ * label, agent, elapsed time and tokens spent so far. Done rows show the final elapsed
+ * time and tokens together: `✓ label · Ns · M tokens`. Elapsed time is shown from the
+ * start, not only at completion (Q107): a run that has been going for two minutes must
+ * look different from one that started a second ago.
  *
  * Session limits are read from module state set by `setSessionLimits` (called from
  * `src/index.ts`), so this module has no dependency on the host `pi` API.
@@ -179,16 +180,17 @@ export function renderStepWidget(): void {
       : `session ${spent}/${currentSessionLimits.maxTokens} tokens`;
   const started = sessionStartedAt;
   const sessionTime =
-    started === undefined ? "" : ` · ${Math.floor((Date.now() - started) / 1000)}s`;
+    started === undefined ? "" : ` · ${formatDuration(Date.now() - started)}`;
   const rows = [`agent · ${session}${sessionTime}`];
   for (const step of steps.filter((entry) => entry.status === "running")) {
     const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
-    rows.push(`▸ ${step.label} (${step.agent})${tokens}`);
+    const seconds = ` · ${formatDuration(Date.now() - step.startedAt)}`;
+    rows.push(`▸ ${step.label} (${step.agent})${seconds}${tokens}`);
   }
   for (const step of steps.filter((entry) => entry.status === "done")) {
     const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
     const seconds =
-      step.finishedAt === undefined ? "" : ` · ${Math.floor((step.finishedAt - step.startedAt) / 1000)}s`;
+      step.finishedAt === undefined ? "" : ` · ${formatDuration(step.finishedAt - step.startedAt)}`;
     rows.push(`✓ ${step.label}${seconds}${tokens}`);
   }
   try {
@@ -220,8 +222,8 @@ export function renderProgressText(): string {
   if (running.length > 0) {
     parts.push(`${running.length} agent(s) running`);
     for (const step of running) {
-      const forMs = Math.floor((Date.now() - step.startedAt) / 1000);
-      parts.push(`${step.label} (${step.agent}): ${forMs}s`);
+      const forMs = formatDuration(Date.now() - step.startedAt);
+      parts.push(`${step.label} (${step.agent}): ${forMs}`);
     }
   } else {
     parts.push("no agents running");

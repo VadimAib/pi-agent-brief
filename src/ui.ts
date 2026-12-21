@@ -10,7 +10,7 @@ import type { CustomEntry, EntryRenderOptions, Theme } from "@earendil-works/pi-
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentConfig } from "./agents.ts";
 import { UNLIMITED, formatCost, formatTokens } from "./budget.ts";
-import type { BriefDetails, BriefStatus, BriefStructured } from "./result.ts";
+import { formatDuration, type BriefDetails, type BriefStatus, type BriefStructured } from "./result.ts";
 
 /**
  * The arguments a renderer may see. Deliberately loose: the renderer runs before
@@ -93,7 +93,9 @@ export function renderResultText(details: BriefDetails, expanded: boolean): stri
     details.maxTokens !== null && details.maxTokens !== undefined && details.tokens > details.maxTokens
       ? ` over=+${details.tokens - details.maxTokens}`
       : "";
-  const header = `[${details.label} ${details.status} ${formatTokens(details.tokens, details.maxTokens ?? UNLIMITED)}${over}${left} cost=${formatCost(details.cost ?? undefined)} ${context} ${session}]`;
+  const duration =
+    typeof details.durationMs === "number" ? ` dur=${formatDuration(details.durationMs)}` : "";
+  const header = `[${details.label} ${details.status}${duration} ${formatTokens(details.tokens, details.maxTokens ?? UNLIMITED)}${over}${left} cost=${formatCost(details.cost ?? undefined)} ${context} ${session}]`;
 
   if (!expanded) return header;
 
@@ -115,6 +117,8 @@ export function renderResultText(details: BriefDetails, expanded: boolean): stri
 export interface StepEntry {
   label: string;
   status: BriefStatus;
+  /** Wall-clock time this child took, in milliseconds (Q107). */
+  durationMs?: number;
   tokens: number;
   /** The effective ceiling, or `null` when the run was unlimited (Q84). */
   maxTokens: number | null;
@@ -153,8 +157,9 @@ export function renderStepEntryText(entry: StepEntry, expanded: boolean): string
     entry.maxTokens !== null && entry.tokens > entry.maxTokens
       ? ` over=+${entry.tokens - entry.maxTokens}`
       : "";
+  const duration = entry.durationMs === undefined ? "" : ` dur=${formatDuration(entry.durationMs)}`;
   const parts = [
-    `[${entry.label} ${entry.status} ${formatTokens(entry.tokens, entry.maxTokens ?? UNLIMITED)}${over}${left} cost=${formatCost(entry.cost)} ${context} ${session}]`,
+    `[${entry.label} ${entry.status}${duration} ${formatTokens(entry.tokens, entry.maxTokens ?? UNLIMITED)}${over}${left} cost=${formatCost(entry.cost)} ${context} ${session}]`,
   ];
   if (entry.budgetReason !== undefined) parts.push(`[budget] ${entry.budgetReason}`);
   if (!expanded) return parts.join("\n");
@@ -172,6 +177,39 @@ export function renderStepEntry(
   _theme: Theme,
 ): Text {
   return new Text(entry.data === undefined ? "" : renderStepEntryText(entry.data, options.expanded), 1, 0);
+}
+
+/**
+ * The message a finished background job pushes into the session (Q108). It is the digest the
+ * `agent-result` tool would return, with a header naming the job and how long it took, so the
+ * human sees the report and the model gets it without polling. Structural on purpose: `ui.ts`
+ * takes the job's fields as an argument instead of importing the job store.
+ */
+export interface JobReport {
+  jobId: string;
+  status: string;
+  label?: string;
+  durationMs?: number;
+  error?: string;
+  sessionFile?: string;
+  /** The rendered digest blocks; absent for a job restored from the branch (Q72). */
+  content?: string;
+}
+
+/** The wake-up message for one finished job: a header, then the digest. */
+export function jobReportText(job: JobReport): string {
+  const name = job.label === undefined ? job.jobId : `${job.jobId} (${job.label})`;
+  const took = job.durationMs === undefined ? "" : ` in ${formatDuration(job.durationMs)}`;
+  const head =
+    job.status === "failed"
+      ? `agent: job ${name} failed${took}: ${job.error ?? "unknown error"}`
+      : `agent: job ${name} finished${took} (${job.status})`;
+  const body =
+    job.content ??
+    (job.sessionFile === undefined
+      ? ""
+      : `digest not retained; session=${job.sessionFile}`);
+  return body === "" ? head : `${head}\n\n${body}`;
 }
 
 /**

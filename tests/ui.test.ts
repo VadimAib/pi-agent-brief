@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
+import { agentsListing, buildCatalog, jobReportText, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
 import type { BriefDetails } from "../src/result.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
@@ -165,6 +165,31 @@ describe("buildCatalog (Q75)", () => {
   });
 });
 
+describe("jobReportText (Q108)", () => {
+  it("names the job, its duration and the digest", () => {
+    const text = jobReportText({
+      jobId: "agent-1",
+      status: "completed",
+      label: "docs-review",
+      durationMs: 12_400,
+      content: "[docs-review ok dur=12s tokens=1]",
+    });
+    expect(text).toBe(
+      "agent: job agent-1 (docs-review) finished in 12s (completed)\n\n[docs-review ok dur=12s tokens=1]",
+    );
+  });
+
+  it("reports a failure with its error", () => {
+    const text = jobReportText({ jobId: "agent-2", status: "failed", durationMs: 3_000, error: "boom" });
+    expect(text).toBe("agent: job agent-2 failed in 3s: boom");
+  });
+
+  it("points at the session when the digest was not retained (Q72)", () => {
+    const text = jobReportText({ jobId: "agent-3", status: "completed", sessionFile: "/s.jsonl" });
+    expect(text).toContain("digest not retained; session=/s.jsonl");
+  });
+});
+
 describe("renderCallText: empty tasks", () => {
   it("does not leave a dangling colon", () => {
     expect(renderCallText({ tasks: [] })).toBe("agent tasks 0");
@@ -192,6 +217,12 @@ describe("per-child display block (Q80)", () => {
     const text = renderStepEntryText(entry(), false);
     expect(text).toBe(
       "[docs-review ok tokens=12400/150000 left=588000 cost=$0.0123 ctx=8% session=/sessions/a.jsonl]",
+    );
+  });
+
+  it("prints the elapsed time in the block (Q107)", () => {
+    expect(renderStepEntryText(entry({ durationMs: 12_400 }), false)).toContain(
+      "ok dur=12s tokens=",
     );
   });
 

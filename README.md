@@ -135,13 +135,17 @@ agent({
   session, and steps after it start fresh. `resumedStepIndex` without `resume` is a load
   error, and an index outside the step range is rejected. The session budget stays shared,
   so a resume cannot bypass the ceiling; the step's own budget is new.
-- **Background by default; synchronous mode is a human decision (Q103, Q105).** `agent`
-  returns a `jobId` immediately without waiting, and `agent-result` collects the digest when
-  ready. The main session never waits for sub-agents. The model cannot request synchronous
-  execution: `background` is not in the tool schema. A human who wants the full envelope
-  before the call returns starts Pi with `--agent-sync`, which makes every `agent` call
-  synchronous. While the job runs, `agent-result` reports `status: "running"`; when finished
-  it returns the full digest envelope. A failed job reports its error.
+- **Background by default; synchronous mode is a human decision (Q103, Q105, Q108).** `agent`
+  returns a `jobId` immediately without waiting. The main session never waits for
+  sub-agents. When the job finishes, the extension pushes its digest into the session as a
+  message: the human sees the report in the transcript, and the model reads it without
+  calling a tool. Do not poll `agent-result` — it is there to re-read a digest, to collect
+  one programmatically, or to cancel a job. The model cannot request synchronous execution:
+  `background` is not in the tool schema. A human who wants the full envelope before the
+  call returns starts Pi with `--agent-sync`, which makes every `agent` call synchronous.
+  While the job runs, `agent-result` reports `status: "running"`; when finished it returns
+  the full digest envelope. A failed job reports its error. After an abort the digest lands
+  in the context without starting a turn, so a run the user stopped does not spend another.
   `agent-result({ jobId, cancel: true })` stops a running job: its children are aborted, and
   the job is reported as `cancelled` instead of coming back as `completed` when the last
   child returns. A background job is deliberately not tied to the tool call's abort signal,
@@ -158,7 +162,7 @@ Every step returns an envelope line followed by the child's last assistant messa
 to a fixed bound (nothing is condensed — only cut):
 
 ```
-[scout ok tokens=12400/150000 left=588000 cost=$0.0123 ctx=8% session=/sessions/child.jsonl]
+[scout ok dur=12s tokens=12400/150000 left=588000 cost=$0.0123 ctx=8% session=/sessions/child.jsonl]
 <digest text>
 [truncated: 340 lines, 51200 bytes total]
 ```
@@ -167,21 +171,21 @@ With no ceiling (the default), the envelope has no `/max` and `structuredContent
 is `null`:
 
 ```
-[scout ok tokens=12400 left=588000 cost=$0.0123 ctx=8% session=/sessions/child.jsonl]
+[scout ok dur=12s tokens=12400 left=588000 cost=$0.0123 ctx=8% session=/sessions/child.jsonl]
 ```
 
 When the budget, not the agent, ended the run, the envelope also carries the overshoot and
 why:
 
 ```
-[reviewer aborted tokens=14610/4000 over=+10610 left=961190 cost=$0.0000 ctx=1% session=...]
+[reviewer aborted dur=4s tokens=14610/4000 over=+10610 left=961190 cost=$0.0000 ctx=1% session=...]
 [budget] tokens 14610 > maxTokens 4000; hard abort at the ceiling
 ```
 
 When the caller aborted the run, the envelope carries the reason:
 
 ```
-[scout aborted tokens=3811 left=996189 cost=$0.0000 ctx=1% session=...]
+[scout aborted dur=2s tokens=3811 left=996189 cost=$0.0000 ctx=1% session=...]
 [aborted] stopped by the caller
 ```
 
@@ -198,7 +202,7 @@ from the moment it starts, so four children are four rows, not one line:
 agent · session 14000 tokens
 ▸ survey (scout) · 12s · 0 tokens
 ▸ review (reviewer) · 8s · 0 tokens
-✓ inventory (scout) · 3400 tokens
+✓ inventory (scout) · 6s · 3400 tokens
 ```
 
 The widget is a UI surface, not a message: it costs no context tokens. The three surfaces
@@ -208,6 +212,9 @@ what the model reads**.
 Fields:
 
 - `label` — the step's display identity
+- `dur` — wall-clock time the child took, from before the spawn to after the stop, printed
+  as `12s`, `1m05s` or `1h02m`. Absent when the step never ran (a budget refusal).
+  `structuredContent.durationMs` carries the milliseconds
 - `status` — `ok`, `timeout`, `aborted`, or `error`. `aborted` means
   the run was stopped before it finished — by the budget ceiling or by the caller's abort;
   the body says which when the child had no final message

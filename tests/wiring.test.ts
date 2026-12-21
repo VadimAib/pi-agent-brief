@@ -20,6 +20,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
 });
 
 import agentExtension from "../src/index.ts";
+import { clearJobs, setJob } from "../src/jobs.ts";
 import { RULES_ENV, writeRulesFile } from "../src/runner.ts";
 
 type Handler = (...args: any[]) => any;
@@ -38,6 +39,7 @@ function makeApi(): { api: any; handlers: Record<string, Handler[]>; commands: R
     }),
     registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
+    sendMessage: vi.fn(),
     getFlag: vi.fn((name: string) => (name === "agent-sync" ? "true" : undefined)),
     events: { on: vi.fn(), emit: vi.fn() },
     ui: { notify: vi.fn() },
@@ -49,6 +51,7 @@ const cleanups: Array<() => void> = [];
 
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
+  clearJobs();
   delete process.env[RULES_ENV];
   delete process.env.PI_AGENT_BRIEF_TEMPERATURE;
   delete process.env.PI_AGENT_BRIEF_SEED;
@@ -118,6 +121,64 @@ describe("before_agent_start catalog (Q75)", () => {
     expect(catalog).toContain("scout");
     expect(catalog).toContain("worker");
     expect(catalog).toContain("agent({skills: [...]})");
+  });
+});
+
+describe("wake-up on a finished background job (Q108)", () => {
+  it("pushes the digest into the session and starts a turn", async () => {
+    const { api, handlers } = makeApi();
+    agentExtension(api);
+    await handlers.session_start![0]!({}, childContext());
+
+    setJob("agent-test", {
+      status: "completed",
+      steps: [],
+      content: "[scout ok dur=12s tokens=1]",
+      durationMs: 12_000,
+    });
+    await handlers.agent_settled![0]!({ aborted: false });
+
+    expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    const [message, options] = api.sendMessage.mock.calls[0]!;
+    expect(message.customType).toBe("agent-job");
+    expect(message.content).toContain("finished in 12s");
+    expect(message.content).toContain("[scout ok dur=12s tokens=1]");
+    expect(message.display).toBe(true);
+    expect(options).toEqual({ triggerTurn: true });
+  });
+
+  it("does not start a turn after an abort", async () => {
+    const { api, handlers } = makeApi();
+    agentExtension(api);
+    await handlers.session_start![0]!({}, childContext());
+
+    setJob("agent-test", { status: "completed", steps: [], content: "digest" });
+    await handlers.agent_settled![0]!({ aborted: true });
+
+    expect(api.sendMessage.mock.calls[0]![1]).toEqual({ triggerTurn: false });
+  });
+
+  it("reports a job at most once", async () => {
+    const { api, handlers } = makeApi();
+    agentExtension(api);
+    await handlers.session_start![0]!({}, childContext());
+
+    setJob("agent-test", { status: "completed", steps: [], content: "digest" });
+    await handlers.agent_settled![0]!({ aborted: false });
+    await handlers.agent_settled![0]!({ aborted: false });
+
+    expect(api.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("never wakes for a cancelled job", async () => {
+    const { api, handlers } = makeApi();
+    agentExtension(api);
+    await handlers.session_start![0]!({}, childContext());
+
+    setJob("agent-test", { status: "cancelled", steps: [] });
+    await handlers.agent_settled![0]!({ aborted: false });
+
+    expect(api.sendMessage).not.toHaveBeenCalled();
   });
 });
 

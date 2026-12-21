@@ -509,6 +509,9 @@ export interface SessionCounter {
 export interface RunOutcome {
   status: BriefStatus;
   text: string;
+  /** Wall-clock time this child took, in milliseconds (Q107). A fake client in a test
+   *  need not report one, so it is optional; `runChild` always sets it. */
+  durationMs?: number;
   /** Tokens spent by *this* call, not by the session. */
   tokens: number;
   cost: number | undefined;
@@ -545,6 +548,9 @@ function worse(
  */
 export async function runChild(request: RunRequest): Promise<RunOutcome> {
   const { client, callLimits, sessionLimits, counter } = request;
+  // The clock starts before the spawn, so the figure covers process start-up too: that is
+  // the time the caller actually waits (Q107).
+  const startedAt = Date.now();
   let call = emptyBudget();
   // Widened to `string` on purpose: the value is assigned from an event callback, which
   // control-flow analysis cannot see, so a union annotation would be narrowed to "ok" and
@@ -672,6 +678,7 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     status,
     // A cancelled run usually has no final message: say why the body is empty.
     text: cancelled && body === "" ? "stopped by the caller before the agent finished" : body,
+    durationMs: Date.now() - startedAt,
     tokens: call.tokens,
     cost: call.cost,
     contextPercent: stats?.contextUsage?.percent ?? undefined,

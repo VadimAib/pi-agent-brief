@@ -44,8 +44,8 @@ import {
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, SYNC_FLAG, planBrief, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
 import type { BriefDetails } from "./result.ts";
-import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, stepPreview, type StepEntry } from "./ui.ts";
-import { MAX_JOBS, type BriefJob, generateJobId, setJob, settleJob, getJob, deleteJob, getRunningJobs, jobsSize, deleteOldestJob, restoreJobs } from "./jobs.ts";
+import { agentsListing, buildCatalog, jobReportText, renderCall, renderResult, renderStepEntry, stepPreview, type StepEntry } from "./ui.ts";
+import { MAX_JOBS, type BriefJob, generateJobId, setJob, settleJob, getJob, deleteJob, getRunningJobs, jobsSize, deleteOldestJob, restoreJobs, takeUnreported } from "./jobs.ts";
 import { setUIContext, onStepStart, onStepEnd, setActiveJob, deleteActiveJob, markStepDoneIfRunning, clearStepWidget, startStepTicker, renderStepWidget, renderProgressText, setSessionLimits, setStepTokens, PROGRESS_TICK_MS } from "./live.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
@@ -98,6 +98,11 @@ const EXTENSION_ENTRY = fileURLToPath(new URL("../index.ts", import.meta.url));
 /** The package's prompt templates, registered with the host via `resources_discover` (Q51). */
 const PACKAGE_PROMPTS_DIR = fileURLToPath(new URL("../prompts", import.meta.url));
 
+/** The custom message type a finished background job pushes into the session (Q108). */
+const JOB_MESSAGE_TYPE = "agent-job";
+/** Jobs that finish close together are reported in one message, not one turn each. */
+const WAKE_DEBOUNCE_MS = 200;
+
 /**
  * The host's `JsonValue` has an index signature that `BriefStructured` deliberately does not:
  * a public interface with `[key: string]: ...` accepts any typo. The shape is JSON by
@@ -121,6 +126,14 @@ export default function agentExtension(pi: ExtensionAPI): void {
   const sessionCounter: SessionCounter = { state: emptyBudget(), reserved: 0 };
   /** Set when the durable budget record is corrupt; the safe answer is to refuse. */
   let budgetError: string | undefined;
+  /** True while the main session runs a turn; a wake-up waits for it to settle (Q108). */
+  let busy = false;
+  /** After an abort the user asked for quiet: later digests land in context without a turn. */
+  let quiet = false;
+  /** Open extension dialogs; a wake-up waits for them so no turn starts behind a screen. */
+  let uiPrompts = 0;
+  let promptOpenedWhileBusy = false;
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined;
 
   const sessionLimits = (): BudgetScope => {
     // No ceiling by default (Q84): a run is bounded by what the caller sets, by the model's
@@ -153,6 +166,45 @@ export default function agentExtension(pi: ExtensionAPI): void {
   const concurrency = (): number => {
     const value = numericFlag(pi, MAX_CONCURRENT_FLAG);
     return value === undefined ? MAX_CONCURRENT : Math.min(value, MAX_STEPS);
+  };
+
+  /**
+   * Deliver every finished job's digest to the session (Q108). `triggerTurn` starts a run so
+   * the model reads the digest without polling; after an abort it is false, so the digest
+   * lands in the context without spending a turn the user did not ask for.
+   */
+  const flushReports = (): void => {
+    if (wakeTimer !== undefined) {
+      clearTimeout(wakeTimer);
+      wakeTimer = undefined;
+    }
+    const ready = takeUnreported();
+    if (ready.length === 0) return;
+    const content = ready.map(({ jobId, job }) => jobReportText({ ...job, jobId })).join("\n\n");
+    try {
+      pi.sendMessage(
+        {
+          customType: JOB_MESSAGE_TYPE,
+          content,
+          display: true,
+          details: { jobs: ready.map(({ jobId }) => jobId) },
+        },
+        { triggerTurn: !quiet },
+      );
+    } catch {
+      // This runs from a timer callback, where a throw would take the whole process down.
+    }
+  };
+
+  /** Debounce so jobs that finish together produce one message, not one turn each. */
+  const scheduleReport = (): void => {
+    if (wakeTimer !== undefined) return;
+    wakeTimer = setTimeout(() => {
+      wakeTimer = undefined;
+      // While the agent works, the digest waits for agent_settled instead of interrupting it.
+      if (!busy && uiPrompts === 0) flushReports();
+    }, WAKE_DEBOUNCE_MS);
+    wakeTimer.unref?.();
   };
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
@@ -200,6 +252,40 @@ export default function agentExtension(pi: ExtensionAPI): void {
     // Parent role: recover background jobs from the branch (Q72). A job recorded as
     // `running` was cut off by the restart and is reported as `interrupted`.
     restoreJobs(readJobRecords(ctx.sessionManager.getBranch() as never));
+  });
+
+  // Wake-up lifecycle (Q108). A background job outlives the turn that started it, so its
+  // digest is pushed into the session when it finishes instead of being polled for.
+  pi.on("agent_start", async () => {
+    busy = true;
+    // A new run is the user asking for activity again, so an earlier abort no longer silences wakes.
+    quiet = false;
+    // A dialog opened during the previous run cannot outlive it, so a lost ui_prompt_end
+    // must not block wakes forever.
+    if (uiPrompts > 0 && promptOpenedWhileBusy) {
+      uiPrompts = 0;
+      promptOpenedWhileBusy = false;
+    }
+  });
+
+  pi.on("ui_prompt_start", async () => {
+    if (uiPrompts === 0) promptOpenedWhileBusy = busy;
+    uiPrompts += 1;
+  });
+
+  pi.on("ui_prompt_end", async () => {
+    uiPrompts = Math.max(0, uiPrompts - 1);
+    if (uiPrompts === 0) promptOpenedWhileBusy = false;
+    // The digest waited for the screen to close; deliver it now rather than at the next settle.
+    if (uiPrompts === 0 && !busy) flushReports();
+  });
+
+  pi.on("agent_settled", async (event) => {
+    busy = false;
+    // After an abort the user asked for quiet: later digests land in the context without a turn.
+    quiet = event.aborted;
+    // A dialog that is still open owns the screen; its ui_prompt_end delivers the digest.
+    if (uiPrompts === 0) flushReports();
   });
 
   // Child role: force the agent's temperature/seed on the provider payload (Q49).
@@ -286,6 +372,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
     return {
       label: outcome.label,
       status: outcome.status,
+      durationMs: outcome.durationMs,
       tokens: outcome.tokens,
       maxTokens: ceilingOrNull(outcome.maxTokens),
       cost: outcome.cost,
@@ -339,7 +426,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
     name: "agent",
     label: "Agent",
     description:
-      "Delegate a task to an isolated subagent session and get a bounded digest back. Every run reports exact token and cost figures; a ceiling is opt-in. " +
+      "Delegate a task to an isolated subagent session and get a bounded digest back. Every run reports exact token, cost and elapsed-time figures; a ceiling is opt-in. " +
+      "Background mode is the default: the call returns a jobId immediately and you are woken with the digest when the job finishes — do not poll agent-result. " +
       "Available agents: scout (read-only codebase exploration), worker (general-purpose default, no domain), reviewer (read-only code review). " +
       "Use /agents to list all available agents.",
     parameters: Type.Object({
@@ -463,7 +551,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
     promptSnippet: "agent: delegate to an isolated subagent with a hard cost ceiling",
     promptGuidelines: [
       "Use agent when a task would flood the context with exploration or produce a large diff.",
-      "Every agent call reports tokens and cost; check them before starting more work.",
+      "Every agent call reports tokens, cost and elapsed time; check them before starting more work.",
+      "Do not poll agent-result: a background job wakes you with its digest when it finishes.",
       "Call /agents to see the full list of available agents before choosing one.",
     ],
 
@@ -571,12 +660,15 @@ export default function agentExtension(pi: ExtensionAPI): void {
           deleteOldestJob();
         }
         const controller = new AbortController();
+        // The job's clock starts here, so its report can name the duration (Q107).
+        const startedAt = Date.now();
         const pendingSteps = plan.mode === "single" ? [plan.steps[0]!] : plan.steps;
         setJob(jobId, {
           status: "running",
           steps: jobSteps,
           controller,
           labels: pendingSteps.map((step) => step.label),
+          startedAt,
         });
         appendJob(pi, { jobId, status: "running", at: Date.now() });
 
@@ -612,9 +704,11 @@ export default function agentExtension(pi: ExtensionAPI): void {
             const result = await executePlan(plan, bgDeps);
             clearStepWidget(labels);
             if (result.refused !== undefined) {
-              if (!settleJob(jobId, { status: "failed", error: result.refused, steps: jobSteps })) return;
+              const endedAt = Date.now();
+              if (!settleJob(jobId, { status: "failed", error: result.refused, steps: jobSteps, startedAt, endedAt, durationMs: endedAt - startedAt })) return;
               deleteActiveJob(jobId);
-              appendJob(pi, { jobId, status: "failed", error: result.refused, at: Date.now() });
+              appendJob(pi, { jobId, status: "failed", error: result.refused, durationMs: endedAt - startedAt, at: endedAt });
+              scheduleReport();
               return;
             }
             const blocks: string[] = [];
@@ -629,7 +723,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
             const finalStructured: BriefStructured =
               plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
             const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
-            if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps, content: blocks.join("\n\n") })) return;
+            const endedAt = Date.now();
+            if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps, content: blocks.join("\n\n"), startedAt, endedAt, durationMs: endedAt - startedAt })) return;
             deleteActiveJob(jobId);
             appendJob(pi, {
               jobId,
@@ -637,14 +732,19 @@ export default function agentExtension(pi: ExtensionAPI): void {
               label: lastOutcome.label,
               tokens: lastOutcome.tokens,
               ...(lastOutcome.cost === undefined ? {} : { cost: lastOutcome.cost }),
+              durationMs: endedAt - startedAt,
               ...(lastOutcome.sessionFile === undefined ? {} : { sessionFile: lastOutcome.sessionFile }),
-              at: Date.now(),
+              at: endedAt,
             });
+            // The digest reaches the session on its own; the model never has to poll (Q108).
+            scheduleReport();
           } catch (error) {
             clearStepWidget(labels);
-            if (!settleJob(jobId, { status: "failed", error: String(error), steps: jobSteps })) return;
+            const endedAt = Date.now();
+            if (!settleJob(jobId, { status: "failed", error: String(error), steps: jobSteps, startedAt, endedAt, durationMs: endedAt - startedAt })) return;
             deleteActiveJob(jobId);
-            appendJob(pi, { jobId, status: "failed", error: String(error), at: Date.now() });
+            appendJob(pi, { jobId, status: "failed", error: String(error), durationMs: endedAt - startedAt, at: endedAt });
+            scheduleReport();
           } finally {
             // Persist the cumulative session spend even when the job failed or was refused.
             appendBudget(pi, sessionCounter.state);
@@ -652,7 +752,12 @@ export default function agentExtension(pi: ExtensionAPI): void {
         })();
 
         return {
-          content: [{ type: "text", text: `agent: job ${jobId} started (background)` }],
+          content: [
+            {
+              type: "text",
+              text: `agent: job ${jobId} started (background); you will be woken with the digest when it finishes — do not poll agent-result`,
+            },
+          ],
           details: {},
           structuredContent: { jobId, status: "accepted" },
         };
@@ -781,6 +886,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
     label: "Agent Result",
     description:
       "Return the result of a background agent job started with `agent`. " +
+      "You are woken automatically when a job finishes, so call this only to re-read a digest or to cancel a job; do not call it in a loop to wait. " +
       "While the job runs, returns status \"running\"; when finished, returns the full digest. " +
       "Pass `cancel: true` to stop a running job.",
     parameters: Type.Object({
@@ -841,7 +947,12 @@ export default function agentExtension(pi: ExtensionAPI): void {
 
       if (job.status === "running") {
         return {
-          content: [{ type: "text", text: `agent: job ${jobId} is still running` }],
+          content: [
+            {
+              type: "text",
+              text: `agent: job ${jobId} is still running; you will be woken when it finishes — do not poll`,
+            },
+          ],
           details: {},
           structuredContent: { jobId, status: "running" } as unknown as StructuredContent,
         };
