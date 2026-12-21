@@ -2,6 +2,23 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.3] — 2026-12-20
+
+### Changed
+- **Subagent progress rendering UX.** Running step rows show only `▸ label (agent)` — no
+  live timer or token count until the step finishes (priority: reduce noise when multiple
+  workers start together). Done rows show final elapsed time with tokens:
+  `✓ label · Ns · M tokens`. The session footer shows total elapsed time alongside tokens
+  (`agent · session M tokens · Ts`), and when no step has completed yet it shows
+  `session starting` instead of `session 0 tokens`.
+
+### Refactored
+- **`src/index.ts` decomposed into `jobs.ts` and `live.ts` (Q104).** Background job store
+  moved to `src/jobs.ts` (115 LOC); live step widget moved to `src/live.ts` (225 LOC).
+  `src/index.ts` reduced from 986 to 850 LOC and is now pure wiring: register tools and
+  commands, wire `pi.on()` handlers, delegate to `jobs.ts` and `live.ts`. No behaviour
+  change.
+
 ## [1.0.2] — 2026-12-20
 
 

@@ -32,7 +32,7 @@ import {
   type BudgetScope,
 } from "./budget.ts";
 import { describeDecision, evaluatePermission, type PermissionRule } from "./permissions.ts";
-import { appendBudget, appendChildUsage, appendJob, appendStepEntry, readJobRecords, restoreBudget, restoreJobs } from "./records.ts";
+import { appendBudget, appendChildUsage, appendJob, appendStepEntry, readJobRecords, restoreBudget } from "./records.ts";
 import { agentToolOutputSchema, formatResult, type BriefOutcome, type BriefStructured } from "./result.ts";
 import {
   RULES_ENV,
@@ -44,6 +44,8 @@ import {
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
 import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, stepPreview, type BriefDetails, type StepEntry } from "./ui.ts";
+import { MAX_JOBS, type BriefJob, generateJobId, setJob, settleJob, getJob, deleteJob, getRunningJobs, jobsSize, deleteOldestJob, restoreJobs } from "./jobs.ts";
+import { setUIContext, onStepStart, onStepEnd, setActiveJob, deleteActiveJob, markStepDoneIfRunning, clearStepWidget, startStepTicker, renderStepWidget, renderProgressText, setSessionLimits, PROGRESS_TICK_MS } from "./live.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
@@ -73,29 +75,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
   let lastUserPrompt = "";
   let childTemperature: number | undefined;
   let childSeed: number | undefined;
-  /** Background jobs: jobId -> outcome. Kept in memory for the lifetime of the extension. */
-  interface BriefJob {
-    status: "running" | "completed" | "failed" | "interrupted" | "cancelled";
-    result?: BriefDetails;
-    /** The formatted envelope + digest, so `agent-result` returns what a foreground call returns. */
-    content?: string;
-    error?: string;
-    steps: BriefOutcome[];
-    /** Present on a job restored from the branch: the digest is not retained (Q72). */
-    sessionFile?: string;
-    label?: string;
-    tokens?: number;
-    cost?: number;
-    /** Present while the job runs: `agent-result({ cancel: true })` aborts through it (Q77). */
-    controller?: AbortController;
-    /** The step labels this job owns, so a cancel clears only its widget rows (Q87). */
-    labels?: string[];
-  }
-  /** Cap on in-memory background jobs to prevent unbounded growth. */
-  const MAX_JOBS = 1000;
-
-  const jobs = new Map<string, BriefJob>();
-
   /**
    * The session budget accumulator: one object for the whole parent session, restored from
    * the branch on `session_start` and shared by foreground calls and background jobs, so a
@@ -105,20 +84,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
   /** Set when the durable budget record is corrupt; the safe answer is to refuse. */
   let budgetError: string | undefined;
 
-  /**
-   * Finish a job unless the caller cancelled it (Q77). A cancelled job must not come back as
-   * `completed` when its last child finally returns, so every completion path goes through here.
-   */
-  function settleJob(jobId: string, patch: BriefJob): boolean {
-    if (jobs.get(jobId)?.status === "cancelled") return false;
-    jobs.set(jobId, patch);
-    return true;
-  }
-
-  function generateJobId(): string {
-    return `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  }
-
   const sessionLimits = (): BudgetScope => {
     // No ceiling by default (Q84): a run is bounded by what the caller sets, by the model's
     // context window, and by the caller's abort.
@@ -126,6 +91,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
     const maxCostUsd = numericFlag(pi, MAX_COST_FLAG);
     return maxCostUsd === undefined ? { maxTokens } : { maxTokens, maxCostUsd };
   };
+  setSessionLimits(sessionLimits());
 
   pi.registerFlag(MAX_TOKENS_FLAG, {
     description: "Per-session token ceiling for agent (default unlimited)",
@@ -149,7 +115,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
     agents = discoverAgents(ctx.cwd, getAgentDir()).agents;
     // The widget belongs to the previous session; clear it and its ticker (Q87).
-    uiContext = ctx;
+    setUIContext(ctx);
+    setSessionLimits(sessionLimits());
     clearStepWidget();
 
     // Child role: the parent left rules behind for us.
@@ -189,17 +156,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
 
     // Parent role: recover background jobs from the branch (Q72). A job recorded as
     // `running` was cut off by the restart and is reported as `interrupted`.
-    for (const record of restoreJobs(readJobRecords(ctx.sessionManager.getBranch() as never))) {
-      jobs.set(record.jobId, {
-        status: record.status,
-        steps: [],
-        ...(record.sessionFile === undefined ? {} : { sessionFile: record.sessionFile }),
-        ...(record.label === undefined ? {} : { label: record.label }),
-        ...(record.tokens === undefined ? {} : { tokens: record.tokens }),
-        ...(record.cost === undefined ? {} : { cost: record.cost }),
-        ...(record.error === undefined ? {} : { error: record.error }),
-      });
-    }
+    restoreJobs(readJobRecords(ctx.sessionManager.getBranch() as never));
   });
 
   // Child role: force the agent's temperature/seed on the provider payload (Q49).
@@ -298,154 +255,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
     };
   }
 
-  /**
-   * Active steps and jobs: a live view of what `agent` is doing right now.
-   * Populated by `onStepStart`/`onStepEnd` and by the background job lifecycle.
-   */
-  interface ActiveStep {
-    label: string;
-    agent: string;
-    status: "running" | "done";
-    startedAt: number;
-    /** Tokens spent so far (0 while running, final value once done). */
-    tokens?: number;
-    /** Context fill in percent, from the child's `getSessionStats()` once done. */
-    contextPercent?: number;
-  }
-  const activeSteps = new Map<string, ActiveStep>();
-  const activeJobs = new Map<string, { label?: string; startedAt: number; status: "running" }>();
-
-  /** The widget key: one row per running or finished child (Q87). */
-  const STEP_WIDGET_KEY = "agent-steps";
-  /** The context the widget is drawn into; refreshed on `session_start` and `execute`. */
-  let uiContext: ExtensionContext | undefined;
-  let stepTicker: ReturnType<typeof setInterval> | undefined;
-
-  function onStepStart(label: string, agent: string): void {
-    activeSteps.set(label, { label, agent, status: "running", startedAt: Date.now(), tokens: 0 });
-  }
-
-  function onStepEnd(
-    label: string,
-    tokens?: number,
-    contextPercent?: number,
-  ): void {
-    const step = activeSteps.get(label);
-    if (step === undefined) return;
-    activeSteps.set(label, {
-      ...step,
-      status: "done",
-      tokens,
-      ...(contextPercent === undefined ? {} : { contextPercent }),
-    });
-  }
-
-  /** Stop the widget ticker; safe to call when it is not running. */
-  function stopStepTicker(): void {
-    if (stepTicker !== undefined) {
-      clearInterval(stepTicker);
-      stepTicker = undefined;
-    }
-  }
-
-  /** Sum of tokens from finished steps in the current call, for the live widget and progress text.
-   *  Each child tracks its own counter; this is only the display aggregate. */
-  function sessionSpent(): number {
-    let total = 0;
-    for (const step of activeSteps.values()) {
-      if (step.status === "done" && typeof step.tokens === "number") total += step.tokens;
-    }
-    return total;
-  }
-
-  /**
-   * Draw the live step list: one row per child, running first, so four children are four
-   * rows from the moment they start (Q87). The transcript blocks (Q80) are the result view;
-   * this is the launch view. It is a widget, not a message, so it costs no context tokens.
-   */
-  function renderStepWidget(): void {
-    const ctx = uiContext;
-    if (ctx === undefined || !ctx.hasUI) return;
-    const steps = [...activeSteps.values()];
-    if (steps.length === 0) {
-      try {
-        ctx.ui.setWidget(STEP_WIDGET_KEY, undefined);
-      } catch {
-        // The session is gone; the next session_start installs a fresh context.
-      }
-      return;
-    }
-    const limits = sessionLimits();
-    const spent = sessionSpent();
-    const session =
-      limits.maxTokens === UNLIMITED
-        ? `session ${spent} tokens`
-        : `session ${spent}/${limits.maxTokens} tokens`;
-    const rows = [`agent · ${session}`];
-    for (const step of steps.filter((entry) => entry.status === "running")) {
-      const seconds = Math.max(0, Math.floor((Date.now() - step.startedAt) / 1000));
-      const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
-      rows.push(`▸ ${step.label} (${step.agent}) · ${seconds}s${tokens}`);
-    }
-    for (const step of steps.filter((entry) => entry.status === "done")) {
-      const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
-      rows.push(`✓ ${step.label}${tokens}`);
-    }
-    try {
-      ctx.ui.setWidget(STEP_WIDGET_KEY, rows);
-    } catch {
-      // A redraw must never throw into a tool call.
-    }
-  }
-
-  /** Start the widget ticker while at least one step runs; it stops itself when none do. */
-  function startStepTicker(): void {
-    if (stepTicker !== undefined) return;
-    stepTicker = setInterval(() => {
-      renderStepWidget();
-      if (![...activeSteps.values()].some((step) => step.status === "running")) stopStepTicker();
-    }, PROGRESS_TICK_MS);
-    stepTicker.unref?.();
-  }
-
-  /**
-   * Remove the given steps (or all of them) and redraw. A background job clears only its
-   * own labels, so another job's rows survive (Q87).
-   */
-  function clearStepWidget(labels?: readonly string[]): void {
-    if (labels === undefined) activeSteps.clear();
-    else for (const label of labels) activeSteps.delete(label);
-    if (![...activeSteps.values()].some((step) => step.status === "running")) stopStepTicker();
-    renderStepWidget();
-  }
-
-  /** How often the live progress ticker fires while steps run (ms). */
-  const PROGRESS_TICK_MS = 2000;
-
-  /** Render a one-line progress summary from the current active steps/jobs. */
-  function renderProgressText(): string {
-    const limits = sessionLimits();
-    const left =
-      limits.maxTokens === UNLIMITED
-        ? "no ceiling"
-        : `${Math.max(0, limits.maxTokens - sessionSpent())} left`;
-    const running = [...activeSteps.values()].filter((s) => s.status === "running");
-    const parts: string[] = [];
-    if (running.length > 0) {
-      parts.push(`${running.length} agent(s) running`);
-      for (const step of running) {
-        const forMs = Math.floor((Date.now() - step.startedAt) / 1000);
-        parts.push(`${step.label} (${step.agent}): ${forMs}s`);
-      }
-    } else {
-      parts.push("no agents running");
-    }
-    parts.push(
-      `session ${sessionSpent()}${limits.maxTokens === UNLIMITED ? "" : `/${limits.maxTokens}`} tokens (${left})`,
-    );
-    if (activeJobs.size > 0) parts.push(`${activeJobs.size} background job(s)`);
-    return `agent progress — ${parts.join("; ")}`;
-  }
 
   // The human's stop for a background job (Q85). A foreground run is stopped with Esc; a
   // background job outlives that signal, so it needs its own command.
@@ -456,7 +265,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         ctx.ui.notify("agent: /agent-cancel needs an interactive UI", "warning");
         return;
       }
-      const running = [...jobs.entries()].filter(([, job]) => job.status === "running");
+      const running = getRunningJobs();
       if (running.length === 0) {
         ctx.ui.notify("agent: no background jobs are running", "info");
         return;
@@ -475,7 +284,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         job.controller?.abort();
         job.status = "cancelled";
         delete job.controller;
-        activeJobs.delete(jobId);
+        deleteActiveJob(jobId);
         clearStepWidget(job.labels);
         appendJob(pi, { jobId, status: "cancelled", at: Date.now() });
       }
@@ -640,7 +449,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
       const plan = planned.plan;
       const skills = discoverSkills(ctx.cwd, getAgentDir());
       // The widget is drawn into the current session's UI (Q87).
-      uiContext = ctx;
+      setUIContext(ctx);
+      setSessionLimits(sessionLimits());
 
       /**
        * Add the child's spend to the parent's totals (Q85). `appendUsage` is the host's
@@ -703,13 +513,12 @@ export default function agentExtension(pi: ExtensionAPI): void {
       if (params.background !== false) {
         const jobId = generateJobId();
         const jobSteps: BriefOutcome[] = [];
-        if (jobs.size >= MAX_JOBS) {
-          const oldest = jobs.keys().next().value;
-          if (oldest !== undefined) jobs.delete(oldest);
+        if (jobsSize() >= MAX_JOBS) {
+          deleteOldestJob();
         }
         const controller = new AbortController();
         const pendingSteps = plan.mode === "single" ? [plan.steps[0]!] : plan.steps;
-        jobs.set(jobId, {
+        setJob(jobId, {
           status: "running",
           steps: jobSteps,
           controller,
@@ -723,11 +532,11 @@ export default function agentExtension(pi: ExtensionAPI): void {
         }
         renderStepWidget();
         startStepTicker();
-        activeJobs.set(jobId, { label: plan.steps[0]?.label, startedAt: Date.now(), status: "running" });
+        setActiveJob(jobId, { label: plan.steps[0]?.label, startedAt: Date.now(), status: "running" });
 
         const bgDeps = makeDeps((outcome) => {
           jobSteps.push(outcome);
-          const job = jobs.get(jobId);
+          const job = getJob(jobId);
           if (job) job.steps = jobSteps;
           onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
           renderStepWidget();
@@ -742,7 +551,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
             clearStepWidget(labels);
             if (result.refused !== undefined) {
               if (!settleJob(jobId, { status: "failed", error: result.refused, steps: jobSteps })) return;
-              activeJobs.delete(jobId);
+              deleteActiveJob(jobId);
               appendJob(pi, { jobId, status: "failed", error: result.refused, at: Date.now() });
               return;
             }
@@ -759,7 +568,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
               plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
             const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
             if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps, content: blocks.join("\n\n") })) return;
-            activeJobs.delete(jobId);
+            deleteActiveJob(jobId);
             appendJob(pi, {
               jobId,
               status: "completed",
@@ -772,7 +581,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
           } catch (error) {
             clearStepWidget(labels);
             if (!settleJob(jobId, { status: "failed", error: String(error), steps: jobSteps })) return;
-            activeJobs.delete(jobId);
+            deleteActiveJob(jobId);
             appendJob(pi, { jobId, status: "failed", error: String(error), at: Date.now() });
           } finally {
             // Persist the cumulative session spend even when the job failed or was refused.
@@ -861,11 +670,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
       }
       // Mark any steps still running as done (refusal or early return).
       for (const step of plan.steps) {
-        const existing = activeSteps.get(step.label);
-        if (existing?.status === "running") {
-          const outcome = result.outcomes.find((o) => o.label === step.label);
-          onStepEnd(step.label, outcome?.tokens, outcome?.contextPercent);
-        }
+        const outcome = result.outcomes.find((o) => o.label === step.label);
+        markStepDoneIfRunning(step.label, outcome?.tokens, outcome?.contextPercent);
       }
 
       const lastStructured = structured[structured.length - 1]!;
@@ -915,7 +721,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         };
       }
 
-      const job = jobs.get(jobId);
+      const job = getJob(jobId);
       if (job === undefined) {
         return {
           content: [{ type: "text", text: `agent-result: unknown job "${jobId}"` }],
@@ -938,7 +744,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
         job.controller?.abort();
         job.status = "cancelled";
         delete job.controller;
-        activeJobs.delete(jobId);
+        deleteActiveJob(jobId);
         clearStepWidget(job.labels);
         appendJob(pi, { jobId, status: "cancelled", at: Date.now() });
         return {
@@ -963,7 +769,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
 
       // Interrupted: the parent restarted mid-run, so nothing will ever finish it (Q72).
       if (job.status === "interrupted") {
-        jobs.delete(jobId);
+        deleteJob(jobId);
         const where = job.sessionFile === undefined ? "" : `; session=${job.sessionFile}`;
         return {
           content: [
@@ -984,7 +790,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
 
       // Cancelled: the caller stopped it, so there is no digest to hand back (Q77).
       if (job.status === "cancelled") {
-        jobs.delete(jobId);
+        deleteJob(jobId);
         return {
           content: [
             {
@@ -999,7 +805,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
       }
 
       // Completed or failed: hand back the result and drop the job from memory.
-      jobs.delete(jobId);
+      deleteJob(jobId);
 
       if (job.status === "failed") {
         return {
