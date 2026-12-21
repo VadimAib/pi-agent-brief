@@ -60,7 +60,7 @@ function makeApi(): Api {
     }),
     registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
-    getFlag: vi.fn(() => undefined),
+    getFlag: vi.fn((name: string) => (name === "agent-sync" ? "true" : undefined)),
     appendUsage: vi.fn(),
     appendEntry: vi.fn(),
     events: { on: vi.fn(), emit: vi.fn() },
@@ -234,9 +234,9 @@ describe("F27 / F30 — parameters the tool does and does not have", () => {
     expect(Object.keys(tool().parameters.properties)).toContain("resume");
   });
 
-  it("F30: background parameter exists, parent turn may return immediately", async () => {
+  it("F30: background is the default; the model cannot request synchronous mode (Q105)", async () => {
     const { tool } = await setup();
-    expect(Object.keys(tool().parameters.properties)).toContain("background");
+    expect(Object.keys(tool().parameters.properties)).not.toContain("background");
   });
 });
 
@@ -658,6 +658,86 @@ describe("F36 — per-step model selection (implemented, Q95)", () => {
     await made.tool().execute("call-1", { task: "one", background: false }, undefined, undefined, ctx);
 
     expect((mocks.createClient.mock.calls[0] as unknown[])[4]).toBeUndefined();
+  });
+});
+
+describe("Q105 — synchronous mode is a human decision", () => {
+  /** Load the extension with an explicit flag map, so the sync flag can be absent. */
+  async function setupWithFlags(flags: Record<string, string>): Promise<Api> {
+    const made = makeApi();
+    made.api.getFlag = vi.fn((name: string) => flags[name]);
+    agentExtension(made.api);
+    await made.handlers.session_start![0]!({}, ctx);
+    return made;
+  }
+
+  it("does not expose `background` to the model", async () => {
+    const { tool } = await setup();
+    const properties = tool().parameters.properties as Record<string, unknown>;
+    expect(properties.background).toBeUndefined();
+  });
+
+  it("ignores a model-supplied background: false without --agent-sync", async () => {
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+    const made = await setupWithFlags({});
+    const result = await made.tool().execute(
+      "call-1",
+      { task: "x", background: false },
+      undefined,
+      undefined,
+      ctx,
+    );
+    // The model asked for sync, but the human did not opt in: the call stays background.
+    expect(result.structuredContent).toMatchObject({ status: "accepted" });
+    expect(result.structuredContent.jobId).toMatch(/^agent-/);
+  });
+
+  it("runs synchronously when --agent-sync is set", async () => {
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+    const made = await setupWithFlags({ "agent-sync": "true" });
+    const result = await made.tool().execute("call-1", { task: "x" }, undefined, undefined, ctx);
+    expect(result.structuredContent).toMatchObject({ status: "ok" });
+  });
+});
+
+describe("Q106 — a virtual parent model is not passed to the child", () => {
+  it("inherits the physical model recorded on the last assistant message", async () => {
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+    const { tool } = await setup();
+    const virtualCtx = {
+      ...ctx,
+      model: { provider: "auto", id: "effort", api: "pi-virtual" },
+      sessionManager: {
+        getBranch: () => [
+          {
+            type: "message",
+            message: {
+              role: "assistant",
+              provider: "kilofree",
+              model: "nvidia/nemotron-3.5-super-vl:free",
+            },
+          },
+        ],
+      },
+    };
+
+    await tool().execute("call-1", { task: "x", background: false }, undefined, undefined, virtualCtx);
+
+    // The child must not receive `auto/effort`: it does not load the router.
+    expect((mocks.createClient.mock.calls[0] as unknown[])[2]).toMatchObject({
+      model: { provider: "kilofree", model: "nvidia/nemotron-3.5-super-vl:free" },
+    });
+  });
+
+  it("passes a physical parent model through unchanged", async () => {
+    mocks.runChild.mockImplementation(async () => outcome("done"));
+    const { tool } = await setup();
+
+    await tool().execute("call-1", { task: "x", background: false }, undefined, undefined, ctx);
+
+    expect((mocks.createClient.mock.calls[0] as unknown[])[2]).toMatchObject({
+      model: { provider: "p", model: "m" },
+    });
   });
 });
 

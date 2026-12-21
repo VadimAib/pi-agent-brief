@@ -29,13 +29,14 @@ pi -ne -e ./index.ts   # loads the checkout in a throwaway session
 the checkout. Once published: `pi install npm:pi-agent-brief`.
 
 The extension registers the `agent` and `agent-result` tools, the `/agents` command and
-the `/agent-cancel` command. Two flags control the session budget; a third sets how many children run at once:
+the `/agent-cancel` command. Two flags control the session budget; a third sets how many children run at once; a fourth makes calls synchronous:
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `--agent-max-tokens` | Per-session token ceiling | unlimited |
 | `--agent-max-cost-usd` | Per-session USD ceiling, enforced only when the provider reports cost | none |
 | `--agent-max-concurrent` | Concurrent children in `tasks[]`, clamped to the 8-step ceiling | `4` |
+| `--agent-sync` | Run every `agent` call synchronously; the main session waits for the children | off |
 
 Example:
 
@@ -113,7 +114,10 @@ agent({
   `tasks[]`/`chain[]` step may carry its own `maxTokens`/`maxCostUsd`, giving that child its
   own isolated ceiling (see "Per-child budget isolation"). The call-level value is the
   per-child default for every step, not a total for the call: the session ceiling
-  (`--agent-max-tokens`) is the total. Omit both and the child is unlimited.
+  (`--agent-max-tokens`) is the total. Omit both and the child is unlimited. A call- or
+  step-level ceiling is refused unless the session ceiling (`--agent-max-tokens` /
+  `--agent-max-cost-usd`) or the agent's `max_tokens`/`max_cost_usd` frontmatter opts in, so
+  the model cannot self-impose a budget the user did not set.
 - `timeoutMs` is a wall-clock checkpoint. When it fires, the child is aborted and the
   session file survives so `resume` can point at it. There is **no default**: a run is
   bounded by its ceilings when set, by the model's context window, and by your abort, not
@@ -131,22 +135,22 @@ agent({
   session, and steps after it start fresh. `resumedStepIndex` without `resume` is a load
   error, and an index outside the step range is rejected. The session budget stays shared,
   so a resume cannot bypass the ceiling; the step's own budget is new.
-- `background` runs the call in the background: `agent` returns a `jobId` immediately
-  without waiting, and `agent-result` collects the digest when ready. Background mode is the
-  default (Q103): the main session never waits for sub-agents. Pass `background: false` for
-  synchronous execution, when you need the full envelope before the call returns. Use it for
-  long exploration or review work that should not block the parent turn. While the job runs,
-  `agent-result` reports `status: "running"`; when finished it returns the full digest
-  envelope. A failed job reports its error. `agent-result({ jobId, cancel: true })` stops a
-  running job: its children are aborted, and the job is reported as `cancelled` instead of
-  coming back as `completed` when the last child returns. A background job is deliberately
-  not tied to the tool call's abort signal, because it outlives that call — `cancel` is how
-  you stop it. Completed, failed and cancelled jobs are dropped from memory after
-  collection, and at most 1000 jobs are held (the oldest is evicted). Each job
-  also leaves a durable record, so after a restart `agent-result` still knows the job: one
-  that was running is reported as `interrupted`, and one that had completed reports its
-  metadata and `session` path (the digest itself is not retained — the child's session file
-  holds the conversation).
+- **Background by default; synchronous mode is a human decision (Q103, Q105).** `agent`
+  returns a `jobId` immediately without waiting, and `agent-result` collects the digest when
+  ready. The main session never waits for sub-agents. The model cannot request synchronous
+  execution: `background` is not in the tool schema. A human who wants the full envelope
+  before the call returns starts Pi with `--agent-sync`, which makes every `agent` call
+  synchronous. While the job runs, `agent-result` reports `status: "running"`; when finished
+  it returns the full digest envelope. A failed job reports its error.
+  `agent-result({ jobId, cancel: true })` stops a running job: its children are aborted, and
+  the job is reported as `cancelled` instead of coming back as `completed` when the last
+  child returns. A background job is deliberately not tied to the tool call's abort signal,
+  because it outlives that call — `cancel` is how you stop it. Completed, failed and
+  cancelled jobs are dropped from memory after collection, and at most 1000 jobs are held
+  (the oldest is evicted). Each job also leaves a durable record, so after a restart
+  `agent-result` still knows the job: one that was running is reported as `interrupted`, and
+  one that had completed reports its metadata and `session` path (the digest itself is not
+  retained — the child's session file holds the conversation).
 
 ### What a run returns
 
@@ -221,6 +225,9 @@ Fields:
 - `left` — session tokens left after this run, so the model can decide whether to start
   more work without a second call
 - `cost` — `$0.0000`, or `cost=unavailable` when the provider reported no usable figure
+- `budgetSource` — where the token ceiling came from: `call`, `session`, `agent`, or `none`
+  (unlimited). Present on `structuredContent` so a script can tell a user-set ceiling from
+  one the agent's frontmatter supplied
 - `ctx` — context fill in percent, or `ctx=?`
 - `session` — the child's session file, or `session=none`
 

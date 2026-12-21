@@ -156,6 +156,11 @@ export interface ChildClient {
   waitForIdle(timeout?: number): Promise<void>;
   getSessionStats(): Promise<ChildStats>;
   getLastAssistantText(): Promise<string | null>;
+  /**
+   * The session's messages, so a model-level failure (`stopReason: "error"`) can be told
+   * apart from a clean finish. Optional: a fake client in a test need not implement it.
+   */
+  getMessages?(): Promise<unknown[]>;
   /** Reopen a saved session, so a run that hit a ceiling can continue (Q65). */
   switchSession(path: string): Promise<unknown>;
 }
@@ -370,6 +375,24 @@ export function assistantUsage(event: unknown): UsageTotals | undefined {
 }
 
 /**
+ * The last assistant message in a session's message list, or `undefined` when there is
+ * none. Used to detect a model-level failure that the process exit code does not show.
+ */
+export function lastAssistantMessage(
+  messages: readonly unknown[] | undefined,
+): { stopReason?: unknown; errorMessage?: unknown } | undefined {
+  if (messages === undefined) return undefined;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (typeof message !== "object" || message === null) continue;
+    const record = message as { role?: unknown; stopReason?: unknown; errorMessage?: unknown };
+    if (record.role !== "assistant") continue;
+    return record;
+  }
+  return undefined;
+}
+
+/**
  * The summarisation call's usage, from a `compaction_end` event (Q86). The host emits
  * `compaction_end` with `result.usage`, not a `message_end`, so a runner that only listens
  * to `message_end` undercounts the spend by the compaction call.
@@ -469,6 +492,11 @@ export interface RunRequest {
   model?: string;
   client: ChildClient;
   skillPointers?: readonly string[];
+  /**
+   * Called with each turn's usage as it arrives (on `message_end` / `compaction_end`), so
+   * the parent can show live token counts before the child finishes (Q63).
+   */
+  onUsage?: (usage: UsageTotals) => void;
 }
 
 /** The session accumulator, mutable so concurrent runs share one ceiling. */
@@ -534,6 +562,9 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     const usage = assistantUsage(event) ?? compactionUsage(event);
     if (usage === undefined) return;
     childUsage = addUsage(childUsage, usage);
+    // Stream the turn's usage to the caller so live token counts can be shown before
+    // the child finishes (Q63).
+    request.onUsage?.(usage);
 
     const callResult = recordUsage(call, usage, callLimits);
     call = callResult.state;
@@ -561,6 +592,8 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
   let stats: ChildStats | undefined;
   let stderr = "";
   let failure: string | undefined;
+  /** The last assistant message's `stopReason`/`errorMessage`, when the client exposes it. */
+  let modelError: string | undefined;
 
   try {
     // A caller that aborted before the spawn must not pay for a child (Q76).
@@ -600,6 +633,21 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     } catch {
       // Same.
     }
+    // A provider error (e.g. 403) does not throw: the child exits 0 with an assistant
+    // message whose `stopReason` is `"error"` and whose content is empty. Without this
+    // check the run would be reported as `ok` with zero tokens and no digest.
+    try {
+      const messages = await client.getMessages?.();
+      const last = lastAssistantMessage(messages);
+      if (last?.stopReason === "error") {
+        modelError =
+          typeof last.errorMessage === "string" && last.errorMessage !== ""
+            ? last.errorMessage
+            : "the model returned an error";
+      }
+    } catch {
+      // The client does not expose messages, or is already gone.
+    }
     try {
       await client.stop();
     } catch {
@@ -615,9 +663,11 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
         ? "timeout"
         : budgetVerdict === "abort"
           ? "aborted"
-          : "ok";
+          : modelError !== undefined
+            ? "error"
+            : "ok";
 
-  const body = failure ?? text;
+  const body = failure ?? modelError ?? text;
   const outcome: RunOutcome = {
     status,
     // A cancelled run usually has no final message: say why the body is empty.

@@ -72,12 +72,25 @@ export function renderCallText(args: CallArgs, isWriter?: (agent: string) => boo
 
 /** The result line: the envelope, plus the body and stderr when expanded. */
 export function renderResultText(details: BriefDetails, expanded: boolean): string {
+  // A result whose label or status is not yet known renders nothing: an empty envelope
+  // like `[undefined undefined tokens=undefined ...]` carries no information and only
+  // appears while children are still starting. Once a step finishes its entry is
+  // appended already filled in, so the filled block shows on its own (Q80).
+  if (details.label === undefined || details.status === undefined) return "";
   const context =
-    details.contextPercent === null ? "ctx=?" : `ctx=${Math.round(details.contextPercent)}%`;
-  const session = details.sessionFile === null ? "session=none" : `session=${details.sessionFile}`;
-  const left = details.sessionRemaining === null ? "" : ` left=${details.sessionRemaining}`;
+    typeof details.contextPercent === "number" && Number.isFinite(details.contextPercent)
+      ? `ctx=${Math.round(details.contextPercent)}%`
+      : "ctx=?";
+  const session =
+    details.sessionFile === undefined || details.sessionFile === null
+      ? "session=none"
+      : `session=${details.sessionFile}`;
+  const left =
+    details.sessionRemaining === undefined || details.sessionRemaining === null
+      ? ""
+      : ` left=${details.sessionRemaining}`;
   const over =
-    details.maxTokens !== null && details.tokens > details.maxTokens
+    details.maxTokens !== null && details.maxTokens !== undefined && details.tokens > details.maxTokens
       ? ` over=+${details.tokens - details.maxTokens}`
       : "";
   const header = `[${details.label} ${details.status} ${formatTokens(details.tokens, details.maxTokens ?? UNLIMITED)}${over}${left} cost=${formatCost(details.cost ?? undefined)} ${context} ${session}]`;

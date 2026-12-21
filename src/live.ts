@@ -79,6 +79,14 @@ export function onStepEnd(
   });
 }
 
+/** Update the live token count for a still-running step (Q63). */
+export function setStepTokens(label: string, tokens: number): void {
+  const step = activeSteps.get(label);
+  if (step === undefined || step.status !== "running") return;
+  step.tokens = tokens;
+  renderStepWidget();
+}
+
 export function setActiveJob(
   jobId: string,
   info: { label?: string; startedAt: number; status: "running" },
@@ -112,7 +120,7 @@ export function stopStepTicker(): void {
 export function sessionSpent(): number {
   let total = 0;
   for (const step of activeSteps.values()) {
-    if (step.status === "done" && typeof step.tokens === "number") total += step.tokens;
+    if (typeof step.tokens === "number") total += step.tokens;
   }
   return total;
 }

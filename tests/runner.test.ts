@@ -75,6 +75,8 @@ interface FakeClient extends ChildClient {
   startCount: number;
   stopCount: number;
   switches: string[];
+  /** Messages `getMessages` returns; a test sets this to simulate a model-level failure. */
+  messages: unknown[];
   /** Every argument `waitForIdle` was called with, so the host default can be asserted (Q76). */
   idleTimeouts: Array<number | undefined>;
 }
@@ -88,6 +90,7 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     startCount: 0,
     stopCount: 0,
     switches: [],
+    messages: [{ role: "assistant", stopReason: "stop", content: [] }],
     idleTimeouts: [],
     async start() {
       client.startCount += 1;
@@ -124,6 +127,9 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     async getLastAssistantText() {
       if (client.startCount === 0) throw new Error("Client not started");
       return "the digest";
+    },
+    async getMessages() {
+      return client.messages;
     },
     async switchSession(path) {
       client.switches.push(path);
@@ -482,6 +488,23 @@ describe("runChild", () => {
     const client = fakeClient([]);
     const result = await runChild(request(client));
     expect(result.usage).toBeUndefined();
+  });
+
+  it("reports a model-level error instead of ok (403 does not throw)", async () => {
+    const client = fakeClient([]);
+    client.messages = [
+      { role: "assistant", stopReason: "error", errorMessage: '403: {"message":"Forbidden"}' },
+    ];
+    const result = await runChild(request(client));
+    expect(result.status).toBe("error");
+    expect(result.text).toContain("403");
+  });
+
+  it("keeps ok when the last assistant message stopped cleanly", async () => {
+    const client = fakeClient([]);
+    client.messages = [{ role: "assistant", stopReason: "stop" }];
+    const result = await runChild(request(client));
+    expect(result.status).toBe("ok");
   });
 
   it("counts the compaction call's usage, so the spend does not reset (Q86)", async () => {

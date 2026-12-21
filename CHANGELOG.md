@@ -2,6 +2,46 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.6] — 2026-12-21
+
+### Added
+- **`budgetSource` on `structuredContent`.** A call- or step-level `maxTokens`/`maxCostUsd`
+  is refused unless the session ceiling (`--agent-max-tokens` / `--agent-max-cost-usd`) or
+  the agent's `max_tokens`/`max_cost_usd` frontmatter opts in, so the model cannot
+  self-impose a budget the user did not set. `budgetSource` (`call` | `session` | `agent` |
+  `none`) records where the effective ceiling came from.
+
+### Changed
+- **Synchronous mode is a human decision (Q105).** A live run showed the model passing
+  `background: false` on its own, which blocked the main session until five review children
+  finished. Background mode was already the default (Q103); the defect was that the model
+  could *choose* the blocking mode. `background` is removed from the tool schema, so the
+  model cannot request it. Synchronous execution is now opt-in by the human with the
+  `--agent-sync` flag: when set, every `agent` call waits for its children; when absent,
+  every call is background. `params.background` is still read for tests and codemode, but a
+  `false` is honoured only when `--agent-sync` is set.
+
+### Fixed
+- **A model-level error is reported as `error`, not `ok`.** A provider failure (e.g. a
+  `403 Forbidden`) does not throw: the child exits 0 with an assistant message whose
+  `stopReason` is `"error"` and whose content is empty, so `runChild` reported `ok` with
+  zero tokens and no digest. `ChildClient` gains an optional `getMessages()`, and `runChild`
+  inspects the last assistant message: `stopReason: "error"` becomes `status: "error"` and
+  the `errorMessage` becomes the body. Pinned by `tests/runner.test.ts`.
+- **A virtual parent model no longer breaks the child (Q106).** With `pi-thinking-shift`
+  loaded, the parent runs on the virtual model `auto/effort`. `agent` inherited it verbatim,
+  so every child exited with `Error: Unknown provider "auto"` — the child does not load the
+  router, and a virtual model is a routing entry, not a provider. `inheritedModel` now
+  detects `api: "pi-virtual"` and passes the physical model recorded on the last assistant
+  message instead; a physical parent model passes through unchanged.
+- **Live token counts update while children run (Q63).** `runChild` now reports each turn's
+  usage through `onUsage`, `executePlan` forwards it per step, and the widget redraws the
+  running row's token count instead of showing `0` until the step finishes. The session
+  total (`sessionSpent`) now includes running steps, not only finished ones.
+- **No `undefined` envelope in the result view.** `renderResultText` returns an empty string
+  when a result's `label` or `status` is still unknown, and renders `ctx=?` / `session=none`
+  instead of `ctx=NaN%` / `session=undefined`.
+
 ## [1.0.5] — 2026-12-21
 
 ### Changed

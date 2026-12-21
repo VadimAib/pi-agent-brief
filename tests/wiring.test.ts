@@ -38,7 +38,7 @@ function makeApi(): { api: any; handlers: Record<string, Handler[]>; commands: R
     }),
     registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
-    getFlag: vi.fn(() => undefined),
+    getFlag: vi.fn((name: string) => (name === "agent-sync" ? "true" : undefined)),
     events: { on: vi.fn(), emit: vi.fn() },
     ui: { notify: vi.fn() },
   };

@@ -42,17 +42,54 @@ import {
   splitModel,
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
-import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
+import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, SYNC_FLAG, planBrief, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
 import type { BriefDetails } from "./result.ts";
 import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, stepPreview, type StepEntry } from "./ui.ts";
 import { MAX_JOBS, type BriefJob, generateJobId, setJob, settleJob, getJob, deleteJob, getRunningJobs, jobsSize, deleteOldestJob, restoreJobs } from "./jobs.ts";
-import { setUIContext, onStepStart, onStepEnd, setActiveJob, deleteActiveJob, markStepDoneIfRunning, clearStepWidget, startStepTicker, renderStepWidget, renderProgressText, setSessionLimits, PROGRESS_TICK_MS } from "./live.ts";
+import { setUIContext, onStepStart, onStepEnd, setActiveJob, deleteActiveJob, markStepDoneIfRunning, clearStepWidget, startStepTicker, renderStepWidget, renderProgressText, setSessionLimits, setStepTokens, PROGRESS_TICK_MS } from "./live.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
   const raw = pi.getFlag(name);
   const value = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : undefined;
   return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * The model a child should inherit (Q95).
+ *
+ * A virtual model (`api: "pi-virtual"`, e.g. `auto/effort` from `pi-thinking-shift`) is a
+ * routing entry, not a provider: passing it to a child that does not load the router fails
+ * with `Unknown provider "auto"`. The physical model that answered last is recorded on the
+ * assistant message, so inherit that instead. When no assistant message exists yet, return
+ * `undefined` and let the child use its own default.
+ */
+function inheritedModel(
+  ctx: ExtensionContext,
+): { provider: string; model: string } | undefined {
+  const current = ctx.model;
+  if (current === undefined) return undefined;
+  if (current.api !== "pi-virtual") return { provider: current.provider, model: current.id };
+
+  const branch = ctx.sessionManager.getBranch() as Array<{
+    type?: string;
+    message?: { role?: string; provider?: string; model?: string };
+  }>;
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (entry?.type !== "message") continue;
+    const message = entry.message;
+    if (message?.role !== "assistant") continue;
+    if (
+      typeof message.provider === "string" &&
+      message.provider !== "" &&
+      typeof message.model === "string" &&
+      message.model !== ""
+    ) {
+      return { provider: message.provider, model: message.model };
+    }
+  }
+  return undefined;
 }
 
 /** This package's entry point, resolved from this module, so the child loads the same code. */
@@ -104,6 +141,11 @@ export default function agentExtension(pi: ExtensionAPI): void {
   });
   pi.registerFlag(MAX_CONCURRENT_FLAG, {
     description: "Maximum concurrent agent children (default 4, ceiling 8)",
+    type: "string",
+  });
+  pi.registerFlag(SYNC_FLAG, {
+    description:
+      "Run agent calls synchronously: the main session waits for every child. Off by default; the model cannot request it (Q105)",
     type: "string",
   });
 
@@ -416,12 +458,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
           description: "Call-scoped context prepended to the child prompt: task scope, check command, known facts.",
         }),
       ),
-      background: Type.Optional(
-        Type.Boolean({
-          description:
-            "Run in the background: returns a jobId immediately; use agent-result to collect the digest. Defaults to true — the main session never waits for sub-agents. Pass background: false for synchronous execution.",
-        }),
-      ),
     }),
     outputSchema: agentToolOutputSchema,
     promptSnippet: "agent: delegate to an isolated subagent with a hard cost ceiling",
@@ -453,6 +489,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
       setUIContext(ctx);
       setSessionLimits(sessionLimits());
 
+      // The model a child inherits: the parent's physical model, never a virtual one (Q95).
+      const parentModel = inheritedModel(ctx);
+
       /**
        * Add the child's spend to the parent's totals (Q85). `appendUsage` is the host's
        * channel for usage the session's own messages do not carry, so the footer and
@@ -469,13 +508,17 @@ export default function agentExtension(pi: ExtensionAPI): void {
           step?.model ??
           plan.model ??
           agent?.model ??
-          (ctx.model === undefined ? undefined : `${ctx.model.provider}/${ctx.model.id}`);
+          (parentModel === undefined ? undefined : `${parentModel.provider}/${parentModel.model}`);
         const { provider, model: modelId } = splitModel(model ?? "");
         appendChildUsage(pi, outcome.usage, provider, modelId, outcome.label);
       }
 
       /** Build dispatch deps with a custom onStep callback (no duplication between modes). */
-      function makeDeps(onStep: (outcome: BriefOutcome) => void, abort?: AbortSignal): DispatchDeps {
+      function makeDeps(
+        onStep: (outcome: BriefOutcome) => void,
+        onUsage: (label: string, tokens: number, index: number, total: number) => void,
+        abort?: AbortSignal,
+      ): DispatchDeps {
         return {
           cwd: ctx.cwd,
           sessionLimits: sessionLimits(),
@@ -494,9 +537,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
               agent,
               ctx.cwd,
               {
-                ...(ctx.model === undefined
-                  ? {}
-                  : { model: { provider: ctx.model.provider, model: ctx.model.id } }),
+                ...(parentModel === undefined ? {} : { model: parentModel }),
                 ...(ctx.thinkingLevel === undefined ? {} : { thinking: ctx.thinkingLevel }),
               },
               EXTENSION_ENTRY,
@@ -505,13 +546,25 @@ export default function agentExtension(pi: ExtensionAPI): void {
             ),
           runChild,
           onStep,
+          onUsage,
           now: () => Date.now(),
         };
       }
 
       // Background mode is the default: the main session never waits for sub-agents.
-      // Pass background: false for synchronous execution (Q103).
-      if (params.background !== false) {
+      // Synchronous execution blocks the parent turn, so it is a human decision (Q105):
+      // the schema has no `background` field, and only `--agent-sync` turns sync on.
+      // `params.background` is still honoured for programmatic callers (tests, codemode),
+      // but a `false` is ignored unless the human opted in.
+      const syncByDefault = pi.getFlag(SYNC_FLAG) === "true";
+      // `background` is deliberately absent from the schema (Q105), so the model cannot
+      // send it. A programmatic caller (tests, codemode) may still pass it; read it through
+      // a cast because the inferred parameter type no longer carries the field.
+      const requested = (params as { background?: boolean }).background;
+      // `true` always means background; a `false` or an absent value means background
+      // unless the human turned sync on with `--agent-sync`.
+      const background = requested === true ? true : !syncByDefault;
+      if (background) {
         const jobId = generateJobId();
         const jobSteps: BriefOutcome[] = [];
         if (jobsSize() >= MAX_JOBS) {
@@ -535,15 +588,23 @@ export default function agentExtension(pi: ExtensionAPI): void {
         startStepTicker();
         setActiveJob(jobId, { label: plan.steps[0]?.label, startedAt: Date.now(), status: "running" });
 
-        const bgDeps = makeDeps((outcome) => {
-          jobSteps.push(outcome);
-          const job = getJob(jobId);
-          if (job) job.steps = jobSteps;
-          onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
-          renderStepWidget();
-          recordChildUsage(outcome);
-          appendStepEntry(pi, stepEntry(outcome));
-        }, controller.signal);
+        const bgDeps = makeDeps(
+          (outcome) => {
+            jobSteps.push(outcome);
+            const job = getJob(jobId);
+            if (job) job.steps = jobSteps;
+            onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
+            renderStepWidget();
+            recordChildUsage(outcome);
+            appendStepEntry(pi, stepEntry(outcome));
+          },
+          (label, tokens, index, total) => {
+            // Live tokens for a running step: redraw the widget so the count moves in
+            // real time instead of only at the end (Q63).
+            setStepTokens(label, tokens);
+          },
+          controller.signal,
+        );
 
         void (async () => {
           const labels = pendingSteps.map((step) => step.label);
@@ -605,28 +666,46 @@ export default function agentExtension(pi: ExtensionAPI): void {
       }
       renderStepWidget();
       startStepTicker();
-      const deps = makeDeps((outcome) => {
-        completed.push(outcome);
-        onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
-        renderStepWidget();
-        recordChildUsage(outcome);
-        // The display block is appended for every finished step, whether or not the host
-        // gave us `onUpdate`: it is the only per-child view of a `tasks[]` call (Q80).
-        appendStepEntry(pi, stepEntry(outcome));
-        if (onUpdate === undefined) return;
-        const blocks = completed.map((entry) => formatResult(entry).content);
-        const latest = completed[completed.length - 1]!;
-        const formatted = formatResult(latest);
-        try {
-          onUpdate({
-            content: [{ type: "text", text: blocks.join("\n\n") }],
-            details: { ...formatted.structuredContent, text: latest.text },
-            structuredContent: formatted.structuredContent as unknown as StructuredContent,
-          });
-        } catch {
-          // Progress is observability; a rendering failure must not lose the step's result.
-        }
-      }, signal);
+      const deps = makeDeps(
+        (outcome) => {
+          completed.push(outcome);
+          onStepEnd(outcome.label, outcome.tokens, outcome.contextPercent);
+          renderStepWidget();
+          recordChildUsage(outcome);
+          // The display block is appended for every finished step, whether or not the host
+          // gave us `onUpdate`: it is the only per-child view of a `tasks[]` call (Q80).
+          appendStepEntry(pi, stepEntry(outcome));
+          if (onUpdate === undefined) return;
+          const blocks = completed.map((entry) => formatResult(entry).content);
+          const latest = completed[completed.length - 1]!;
+          const formatted = formatResult(latest);
+          try {
+            onUpdate({
+              content: [{ type: "text", text: blocks.join("\n\n") }],
+              details: { ...formatted.structuredContent, text: latest.text },
+              structuredContent: formatted.structuredContent as unknown as StructuredContent,
+            });
+          } catch {
+            // Progress is observability; a rendering failure must not lose the step's result.
+          }
+        },
+        (label, tokens, index, total) => {
+          // Live tokens for a running step: redraw the widget so the count moves in
+          // real time instead of only at the end (Q63).
+          setStepTokens(label, tokens);
+          if (onUpdate !== undefined) {
+            try {
+              onUpdate({
+                content: [{ type: "text", text: renderProgressText() }],
+                details: {},
+              });
+            } catch {
+              // Progress is observability; a rendering failure must not block execution.
+            }
+          }
+        },
+        signal,
+      );
 
       // Live progress ticker: updates the host while steps run.
       let progressTicker: ReturnType<typeof setInterval> | undefined;
@@ -701,7 +780,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
     name: "agent-result",
     label: "Agent Result",
     description:
-      "Return the result of a background agent job started with `agent(background: true)`. " +
+      "Return the result of a background agent job started with `agent`. " +
       "While the job runs, returns status \"running\"; when finished, returns the full digest. " +
       "Pass `cancel: true` to stop a running job.",
     parameters: Type.Object({

@@ -43,6 +43,13 @@ export const MAX_STEPS = 8;
 export const MAX_CONCURRENT_FLAG = "agent-max-concurrent";
 
 /**
+ * CLI flag that makes `agent` run synchronously (Q105). Synchronous execution blocks the
+ * main session until every child finishes, so it is a human decision, not a model one:
+ * the model-facing schema has no `background` field, and only this flag turns sync on.
+ */
+export const SYNC_FLAG = "agent-sync";
+
+/**
  * Mutex serializing writer steps in `tasks[]` mode. Two children holding `write`/`edit`/`bash`
  * can race in one tree; this guarantees writer steps never overlap while non-writer steps keep
  * full concurrency. A promise chain: each writer waits for the previous one's promise. Because
@@ -370,6 +377,11 @@ export interface DispatchDeps {
   signal?: AbortSignal;
   /** Called as each step finishes, in completion order, so the caller can stream progress (Q63). */
   onStep?(outcome: BriefOutcome, index: number, total: number): void;
+  /**
+   * Called with a step's live token count as each turn's usage arrives, so the parent can
+   * show live numbers before the child finishes (Q63).
+   */
+  onUsage?(label: string, tokens: number, index: number, total: number): void;
   /** Injected so the record timestamp is not read from a clock inside a pure module. */
   now(): number;
 }
@@ -561,6 +573,8 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
         step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills);
       const noSkills = deps.noSkills?.(agent, callSkills) ?? false;
       const client = deps.createClient(agent, effectiveModel, noSkills);
+      // Live token count for this step, accumulated as each turn's usage arrives.
+      let stepLiveTokens = 0;
       return await deps.runChild({
         agent,
         task,
@@ -575,6 +589,10 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
         ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
         client,
         skillPointers: deps.skillPointers(agent, callSkills),
+        onUsage: (usage) => {
+          stepLiveTokens += usage.totalTokens;
+          deps.onUsage?.(step.label, stepLiveTokens, index, plan.steps.length);
+        },
       });
     };
 

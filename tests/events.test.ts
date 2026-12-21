@@ -43,7 +43,7 @@ function makeApi(): ExtensionAPI {
     registerCommand: vi.fn(),
     registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
-    getFlag: vi.fn(() => undefined),
+    getFlag: vi.fn((name: string) => (name === "agent-sync" ? "true" : undefined)),
     events: {
       on: vi.fn(),
       emit: vi.fn((event: string) => {

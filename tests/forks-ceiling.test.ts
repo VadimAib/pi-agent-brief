@@ -189,7 +189,7 @@ function makeApi(): Api {
     }),
     registerEntryRenderer: vi.fn(),
     registerFlag: vi.fn(),
-    getFlag: vi.fn(() => undefined),
+    getFlag: vi.fn((name: string) => (name === "agent-sync" ? "true" : undefined)),
     appendUsage: vi.fn(),
     appendEntry: vi.fn(),
     events: { on: vi.fn(), emit: vi.fn() },
