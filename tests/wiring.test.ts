@@ -122,6 +122,26 @@ describe("before_agent_start catalog (Q75)", () => {
     expect(catalog).toContain("worker");
     expect(catalog).toContain("agent({skills: [...]})");
   });
+
+  it("does not inject the catalog into a child process", async () => {
+    const { api, handlers } = makeApi();
+    agentExtension(api);
+    const previous = process.env.PI_AGENT_BRIEF_RULES;
+    process.env.PI_AGENT_BRIEF_RULES = "/tmp/rules.json";
+    try {
+      await handlers.session_start![0]!({}, childContext());
+      const systemPromptOptions: { sections: Record<string, string> } = { sections: {} };
+      await handlers.before_agent_start![0]!({
+        messageType: "user",
+        prompt: "review the code",
+        systemPromptOptions,
+      });
+      expect(systemPromptOptions.sections.agent_catalog).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env.PI_AGENT_BRIEF_RULES;
+      else process.env.PI_AGENT_BRIEF_RULES = previous;
+    }
+  });
 });
 
 describe("wake-up on a finished background job (Q108)", () => {

@@ -222,6 +222,15 @@ function parseSteps(
     if ("error" in parsed) return { error: parsed.error };
     steps.push(parsed.step);
   }
+  // Step labels must be unique within a call so usage and model attribution
+  // cannot be misdirected to the wrong step (duplicate-label finding).
+  const seenLabels = new Set<string>();
+  for (const step of steps) {
+    if (seenLabels.has(step.label)) {
+      return { error: `duplicate step label "${step.label}" in "${field}"; labels must be unique` };
+    }
+    seenLabels.add(step.label);
+  }
   return { steps };
 }
 
@@ -551,8 +560,10 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
     }
 
     // Now reserve this step's fixed cost so concurrent siblings see it and cannot all
-    // pass the same pre-check. The reservation is released after the step finishes.
-    sessionCounter.reserved = reserved() + CHILD_FIXED_COST_TOKENS;
+    // pass the same pre-check. The reservation is released after the step finishes —
+    // even when the step throws, so a failed child cannot leak session headroom (Q70).
+    const reservedBefore = reserved();
+    sessionCounter.reserved = reservedBefore + CHILD_FIXED_COST_TOKENS;
 
     // The child's own enforcement ceiling: its limit clamped to what the session has left.
     // The *reservation* is only the child fixed cost (Q78) — siblings are not blocked from
@@ -602,20 +613,23 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
     // `next` is captured locally: after the `await` below, other steps may have already
     // advanced the module-level `writerLock`, so re-reading it would make every step
     // await the newest chain and get the last step's outcome.
-    const run = await withReservation(childCounter, CHILD_FIXED_COST_TOKENS, async () => {
-      if (isWriterStep(step, agent)) {
-        const previous = writerLock;
-        const next = previous.then(runChildStep);
-        // Keep the chain alive if this step rejects: a failed spawn must not block later writers.
-        writerLock = next.catch(() => undefined);
-        await previous.catch(() => undefined);
-        return next;
-      }
-      return runChildStep();
-    });
-
-    // Release this step's reservation and fold its spend into the session total.
-    sessionCounter.reserved = reserved() - CHILD_FIXED_COST_TOKENS;
+    let run: RunOutcome;
+    try {
+      run = await withReservation(childCounter, CHILD_FIXED_COST_TOKENS, async () => {
+        if (isWriterStep(step, agent)) {
+          const previous = writerLock;
+          const next = previous.then(runChildStep);
+          // Keep the chain alive if this step rejects: a failed spawn must not block later writers.
+          writerLock = next.catch(() => undefined);
+          await previous.catch(() => undefined);
+          return next;
+        }
+        return runChildStep();
+      });
+    } finally {
+      sessionCounter.reserved = reservedBefore;
+    }
+    // Fold this step's spend into the session total.
     sessionSpend.tokens += run.tokens;
     sessionSpend.turns += 1;
     if (run.cost === undefined) {

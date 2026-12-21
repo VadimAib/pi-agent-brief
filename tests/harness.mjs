@@ -2,7 +2,7 @@
 /**
  * tests/harness.mjs — headless dispatch scenarios against a fake `RpcClient`.
  *
- * The twenty-two scenarios below. This is the house pattern: no test framework, no timers
+ * The twenty-eight scenarios below. This is the house pattern: no test framework, no timers
  * without work, one process, a results table, and a non-zero exit on the first failure.
  *
  * Run with `npm run test:harness`.

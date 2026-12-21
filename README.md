@@ -78,8 +78,11 @@ agent({
   `scout` and `reviewer` do set `thinking` (`low` and `medium`). The model sees
   the full agent list in a `agent_catalog` system-prompt section
   (name, description, tools, default skills), so it can pick an agent without calling
-  `/agents` first. Skills are listed natively by Pi's `<skills>` section; the catalog adds
-  the line that connects them to `agent({skills: [...]})`.
+  `/agents` first. The same section lists every armable skill by name and short
+  description and states the rule: arm a skill by name with `agent({skills: [...]})` and
+  do not read its file in the main session — the child reads it. Listing the skills there
+  is what stops the model from hunting for them and copying a skill's full text into the
+  main context, which is the expensive failure mode this section exists to prevent.
 - `tasks` accepts up to 8 steps; `chain` accepts up to 8 steps. Four run concurrently by
   default (`--agent-max-concurrent`, clamped to 8) — except that steps whose agent can
   write (`write`, `edit`, `bash`, or no tool restriction at all) are serialized among

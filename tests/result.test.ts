@@ -213,12 +213,12 @@ describe("agentToolOutputSchema: job replies", () => {
   });
 
   it("accepts either a step envelope or a job status", () => {
-    expect(Value.Check(agentToolOutputSchema, { jobId: "agent-1", status: "accepted" })).toBe(true);
+    expect(Value.Check(agentToolOutputSchema, { jobId: "agent-1", status: "running" })).toBe(true);
     expect(Value.Check(agentToolOutputSchema, formatResult(outcome()).structuredContent)).toBe(true);
   });
 
   it("does not accept a job reply as a step envelope", () => {
-    expect(Value.Check(agentOutputSchema, { jobId: "agent-1", status: "accepted" })).toBe(false);
+    expect(Value.Check(agentOutputSchema, { jobId: "agent-1", status: "running" })).toBe(false);
   });
 });
 

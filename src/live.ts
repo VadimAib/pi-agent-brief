@@ -59,7 +59,11 @@ export function setUIContext(ctx: ExtensionContext | undefined): void {
 }
 
 export function onStepStart(label: string, agent: string): void {
-  if (sessionStartedAt === undefined) sessionStartedAt = Date.now();
+  // A fresh batch starts the shared clock; a step added to a batch that is still running
+  // keeps the original start, so the shared timer never jumps backwards or forwards
+  // mid-batch. After a cancel clears every step, the next start resets it (the restart case).
+  const hasRunning = [...activeSteps.values()].some((step) => step.status === "running");
+  if (!hasRunning) sessionStartedAt = Date.now();
   activeSteps.set(label, { label, agent, status: "running", startedAt: Date.now(), tokens: 0 });
 }
 
@@ -113,21 +117,13 @@ export function stopStepTicker(): void {
   }
 }
 
-/**
- * Sum of tokens from finished steps in the current call, for the live widget and
- * progress text. Each child tracks its own counter; this is only the display aggregate.
- */
-export function sessionSpent(): number {
+/** Sum of tokens from finished steps in the current call, for the live widget and progress text. */
+function sessionSpent(): number {
   let total = 0;
   for (const step of activeSteps.values()) {
     if (typeof step.tokens === "number") total += step.tokens;
   }
   return total;
-}
-
-/** Wall clock when the first step of the current call started; undefined until then. */
-export function sessionStarted(): number | undefined {
-  return sessionStartedAt;
 }
 
 /** Clear steps (and the session timer when clearing all). Redraws the widget. */
@@ -184,8 +180,7 @@ export function renderStepWidget(): void {
   const rows = [`agent · ${session}${sessionTime}`];
   for (const step of steps.filter((entry) => entry.status === "running")) {
     const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
-    const seconds = ` · ${formatDuration(Date.now() - step.startedAt)}`;
-    rows.push(`▸ ${step.label} (${step.agent})${seconds}${tokens}`);
+    rows.push(`▸ ${step.label} (${step.agent})${tokens}`);
   }
   for (const step of steps.filter((entry) => entry.status === "done")) {
     const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
@@ -198,13 +193,6 @@ export function renderStepWidget(): void {
   } catch {
     // A redraw must never throw into a tool call.
   }
-}
-
-/** Start the widget ticker while at least one step runs; it stops itself when none do. */
-export function startStepTickerIfNeeded(): void {
-  if (stepTicker !== undefined) return;
-  if (![...activeSteps.values()].some((step) => step.status === "running")) return;
-  startStepTicker();
 }
 
 /**

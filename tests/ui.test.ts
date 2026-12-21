@@ -148,7 +148,34 @@ describe("buildCatalog (Q75)", () => {
     expect(catalog).toContain("Agents (pass to agent({agent: ...})):");
     expect(catalog).toContain("reviewer  reviewer does things; tools: read, glob; default skills: review-checklist");
     expect(catalog).toContain("worker    worker does things; tools: all tools");
-    expect(catalog).toContain("Skills listed in <skills> can be armed for a child via agent({skills: [...]}).");
+    expect(catalog).toContain("agent({skills: [...]})");
+  });
+
+  it("lists skills by name and short description, and forbids reading them here", () => {
+    const catalog = buildCatalog(
+      [{ ...agent("reviewer"), tools: ["read"] }],
+      [
+        { name: "review-arch", description: "Review a project's architecture and report findings.", filePath: "/s/review-arch/SKILL.md", baseDir: "/s/review-arch", sourceInfo: {} as never, disableModelInvocation: false },
+        { name: "review-docs", description: "Review documentation consistency.", filePath: "/s/review-docs/SKILL.md", baseDir: "/s/review-docs", sourceInfo: {} as never, disableModelInvocation: false },
+      ],
+    );
+    expect(catalog).toContain("Skills (pass the name to agent({skills: [...]}) to arm it for a child):");
+    expect(catalog).toContain("review-arch  Review a project's architecture and report findings");
+    expect(catalog).toContain("review-docs  Review documentation consistency");
+    expect(catalog).toContain("do not read its file in this session");
+    // The file path must not be printed: the model must not be tempted to read it.
+    expect(catalog).not.toContain("/s/review-arch/SKILL.md");
+  });
+
+  it("names manual skills separately and never lists them as armable", () => {
+    const catalog = buildCatalog(
+      [{ ...agent("worker") }],
+      [
+        { name: "secret-skill", description: "Manual only.", filePath: "/s/secret/SKILL.md", baseDir: "/s/secret", sourceInfo: {} as never, disableModelInvocation: true },
+      ],
+    );
+    expect(catalog).not.toContain("secret-skill  Manual only");
+    expect(catalog).toContain("Manual skills (secret-skill) are armable only when the user's message names them.");
   });
 
   it("does not print a default-skills clause when the agent has none", () => {

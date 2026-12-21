@@ -43,7 +43,7 @@ export interface BriefJob {
 /** Cap on in-memory background jobs to prevent unbounded growth. */
 export const MAX_JOBS = 1000;
 
-const jobs = new Map<string, BriefJob>();
+const jobsMap = new Map<string, BriefJob>();
 
 export function generateJobId(): string {
   return `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -51,7 +51,7 @@ export function generateJobId(): string {
 
 /** Create or overwrite a job (no cancelled-job protection — use `settleJob` for completion paths). */
 export function setJob(jobId: string, job: BriefJob): void {
-  jobs.set(jobId, job);
+  jobsMap.set(jobId, job);
 }
 
 /**
@@ -60,25 +60,25 @@ export function setJob(jobId: string, job: BriefJob): void {
  * through here. Returns `false` if the job was already cancelled (caller should bail out).
  */
 export function settleJob(jobId: string, patch: BriefJob): boolean {
-  if (jobs.get(jobId)?.status === "cancelled") return false;
-  jobs.set(jobId, patch);
+  if (jobsMap.get(jobId)?.status === "cancelled") return false;
+  jobsMap.set(jobId, patch);
   return true;
 }
 
 export function getJob(jobId: string): BriefJob | undefined {
-  return jobs.get(jobId);
+  return jobsMap.get(jobId);
 }
 
 export function deleteJob(jobId: string): void {
-  jobs.delete(jobId);
+  jobsMap.delete(jobId);
 }
 
 export function getRunningJobs(): [string, BriefJob][] {
-  return [...jobs.entries()].filter(([, job]) => job.status === "running");
+  return [...jobsMap.entries()].filter(([, job]) => job.status === "running");
 }
 
 export function jobsSize(): number {
-  return jobs.size;
+  return jobsMap.size;
 }
 
 /**
@@ -89,7 +89,7 @@ export function jobsSize(): number {
  */
 export function takeUnreported(): Array<{ jobId: string; job: BriefJob }> {
   const ready: Array<{ jobId: string; job: BriefJob }> = [];
-  for (const [jobId, job] of jobs.entries()) {
+  for (const [jobId, job] of jobsMap.entries()) {
     if (job.reported === true) continue;
     if (job.status !== "completed" && job.status !== "failed") continue;
     job.reported = true;
@@ -99,8 +99,13 @@ export function takeUnreported(): Array<{ jobId: string; job: BriefJob }> {
 }
 
 export function deleteOldestJob(): void {
-  const oldest = jobs.keys().next().value;
-  if (oldest !== undefined) jobs.delete(oldest);
+  const oldest = jobsMap.keys().next().value;
+  if (oldest !== undefined) jobsMap.delete(oldest);
+}
+
+/** All jobs as `[jobId, job]` pairs, oldest first (insertion order). */
+export function allJobs(): [string, BriefJob][] {
+  return [...jobsMap.entries()];
 }
 
 /**
@@ -122,7 +127,7 @@ export function restoreJobs(
 ): void {
   for (const record of records) {
     const status = record.status === "running" ? "interrupted" : (record.status as BriefJob["status"]);
-    jobs.set(record.jobId, {
+    jobsMap.set(record.jobId, {
       status,
       steps: [],
       // A restored job has no digest to hand back, so it must never wake the session (Q108).
@@ -139,5 +144,5 @@ export function restoreJobs(
 }
 
 export function clearJobs(): void {
-  jobs.clear();
+  jobsMap.clear();
 }

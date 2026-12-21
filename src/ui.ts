@@ -6,7 +6,7 @@
  * because a TUI component cannot be asserted on without a terminal.
  */
 
-import type { CustomEntry, EntryRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
+import type { CustomEntry, EntryRenderOptions, Skill, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentConfig } from "./agents.ts";
 import { UNLIMITED, formatCost, formatTokens } from "./budget.ts";
@@ -229,29 +229,66 @@ export function agentsListing(agents: readonly AgentConfig[]): string {
 }
 
 /**
- * The model-facing catalog of agents (Q75). Injected as a system-prompt section so the
- * main-session model knows which subagents it can launch. Skills are already listed
- * natively by Pi's `<skills>` section, so this only names the agents and connects the
- * skill list to the `agent` tool. Pure: it formats a value it is given.
+ * One-line skill description for the catalog: whitespace collapsed, trailing period
+ * stripped, capped so a long description cannot inflate the per-request prompt.
  */
-export function buildCatalog(agents: readonly AgentConfig[]): string {
-  if (agents.length === 0) return "";
-  const width = Math.max(...agents.map((agent) => agent.name.length));
-  const lines = agents.map((agent) => {
-    const name = agent.name.padEnd(width);
-    const description = agent.description.replace(/\.$/, "");
-    const tools = agent.tools === undefined ? "all tools" : agent.tools.join(", ");
-    const skills =
-      Array.isArray(agent.skills) && agent.skills.length > 0
-        ? `; default skills: ${agent.skills.join(", ")}`
-        : "";
-    return `  ${name}  ${description}; tools: ${tools}${skills}`;
-  });
-  return [
-    "Agents (pass to agent({agent: ...})):",
-    ...lines,
-    "Skills listed in <skills> can be armed for a child via agent({skills: [...]}).",
-  ].join("\n");
+function shortSkillDescription(description: string): string {
+  const text = description.replace(/\s+/g, " ").replace(/\.$/, "").trim();
+  return text.length <= 90 ? text : `${text.slice(0, 87)}...`;
+}
+
+/**
+ * The model-facing catalog of agents and skills (Q75). Injected as a system-prompt section
+ * so the main-session model knows which subagents it can launch and which skills it can arm
+ * for them, without reading a single skill file.
+ *
+ * Why the skills are listed here even though Pi's `<available_skills>` section already names
+ * them: Pi's section tells the model to *read* a skill file when the task matches, which is
+ * right for the main session but wrong for delegation. A skill armed for a child is read by
+ * the child; reading it in the parent only copies its full text into the main context. The
+ * catalog therefore lists name + short description (enough to choose) and states the rule
+ * explicitly: arm by name, do not read the file here.
+ *
+ * Pure: it formats values it is given.
+ */
+export function buildCatalog(agents: readonly AgentConfig[], skills: readonly Skill[] = []): string {
+  if (agents.length === 0 && skills.length === 0) return "";
+  const lines: string[] = [];
+
+  if (agents.length > 0) {
+    const width = Math.max(...agents.map((agent) => agent.name.length));
+    lines.push("Agents (pass to agent({agent: ...})):");
+    for (const agent of agents) {
+      const name = agent.name.padEnd(width);
+      const description = agent.description.replace(/\.$/, "");
+      const tools = agent.tools === undefined ? "all tools" : agent.tools.join(", ");
+      const defaultSkills =
+        Array.isArray(agent.skills) && agent.skills.length > 0
+          ? `; default skills: ${agent.skills.join(", ")}`
+          : "";
+      lines.push(`  ${name}  ${description}; tools: ${tools}${defaultSkills}`);
+    }
+  }
+
+  const visible = skills.filter((skill) => !skill.disableModelInvocation);
+  const manual = skills.filter((skill) => skill.disableModelInvocation);
+  if (visible.length > 0) {
+    const width = Math.max(...visible.map((skill) => skill.name.length));
+    lines.push("Skills (pass the name to agent({skills: [...]}) to arm it for a child):");
+    for (const skill of visible) {
+      lines.push(`  ${skill.name.padEnd(width)}  ${shortSkillDescription(skill.description)}`);
+    }
+  }
+
+  lines.push(
+    "Arm a skill by name with agent({skills: [...]}); do not read its file in this session — the child reads it. Reading it here only bloats the main context.",
+  );
+  if (manual.length > 0) {
+    lines.push(
+      `Manual skills (${manual.map((skill) => skill.name).join(", ")}) are armable only when the user's message names them.`,
+    );
+  }
+  return lines.join("\n");
 }
 
 /** `renderCall` for the tool definition. */

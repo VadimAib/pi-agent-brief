@@ -116,7 +116,6 @@ export const agentOutputSchema = Type.Object({
 
 /** The lifecycle statuses a background job can report. */
 export const JOB_STATUSES = [
-  "accepted",
   "running",
   "completed",
   "failed",

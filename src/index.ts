@@ -2,6 +2,9 @@
  * index.ts — wiring and lifecycle only. No logic of its own: every decision lives in a
  * module that can be tested without a host, and this file only connects them.
  *
+ * This is the internal wiring hub. The package entry is `../index.ts`, which re-exports
+ * this factory; `package.json` -> `pi.extensions` points there, never here.
+ *
  * It plays two roles, because the same extension is loaded in the parent and in the child:
  *
  *   Parent — registers the `agent` tool and the `/agents` command, owns the session budget
@@ -20,6 +23,7 @@ import {
   type AgentToolResult,
   type ExtensionAPI,
   type ExtensionContext,
+  type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { discoverAgents, type AgentConfig } from "./agents.ts";
 import {
@@ -45,7 +49,7 @@ import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } fr
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, SYNC_FLAG, planBrief, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
 import type { BriefDetails } from "./result.ts";
 import { agentsListing, buildCatalog, jobReportText, renderCall, renderResult, renderStepEntry, stepPreview, type StepEntry } from "./ui.ts";
-import { MAX_JOBS, type BriefJob, generateJobId, setJob, settleJob, getJob, deleteJob, getRunningJobs, jobsSize, deleteOldestJob, restoreJobs, takeUnreported } from "./jobs.ts";
+import { MAX_JOBS, type BriefJob, generateJobId, setJob, settleJob, getJob, deleteJob, getRunningJobs, jobsSize, deleteOldestJob, allJobs, restoreJobs, takeUnreported } from "./jobs.ts";
 import { setUIContext, onStepStart, onStepEnd, setActiveJob, deleteActiveJob, markStepDoneIfRunning, clearStepWidget, startStepTicker, renderStepWidget, renderProgressText, setSessionLimits, setStepTokens, PROGRESS_TICK_MS } from "./live.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
@@ -113,6 +117,14 @@ type StructuredContent = NonNullable<AgentToolResult<BriefDetails>["structuredCo
 export default function agentExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
   let agents: AgentConfig[] = [];
+  /** Skills discovered at `session_start`, so the catalog lists them without per-turn I/O. */
+  let sessionSkills: Skill[] = [];
+  /**
+   * True in a child process: the parent spawns it with the rules env var set (Q43). A child
+   * does not delegate, so it gets no agent catalog — that would only spend tokens per child
+   * and tempt nested delegation.
+   */
+  let childRole = false;
   let sessionRules: PermissionRule[] = [];
   let rulesError: string | undefined;
   let lastUserPrompt = "";
@@ -208,7 +220,12 @@ export default function agentExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+    // The parent spawns a child with the rules env var set (Q43); only the parent delegates.
+    childRole = process.env[RULES_ENV] !== undefined;
     agents = discoverAgents(ctx.cwd, getAgentDir()).agents;
+    // Discover skills once per session: the catalog names them so the model never has to
+    // read a skill file to learn what exists (Q75).
+    sessionSkills = discoverSkills(ctx.cwd, getAgentDir()).skills;
     // The widget belongs to the previous session; clear it and its ticker (Q87).
     setUIContext(ctx);
     setSessionLimits(sessionLimits());
@@ -313,12 +330,14 @@ export default function agentExtension(pi: ExtensionAPI): void {
       lastUserPrompt = event.prompt;
       mentionCache.setPrompt(event.prompt);
     }
-    // Tell the model which subagents it can launch (Q75). Skills are already listed
-    // natively by Pi's `<skills>` section; this section adds the agents and the
-    // connection to `agent({skills: [...]})`. Pi diffs sections, so an unchanged
-    // catalog costs nothing after the first turn.
-    const catalog = buildCatalog(agents);
-    if (catalog !== "") event.systemPromptOptions.sections["agent_catalog"] = catalog;
+    // Tell the model which subagents it can launch (Q75). The section lists the agents and
+    // every armable skill by name and short description, and states the rule: arm by name,
+    // do not read the skill file here — the child reads it. A child process gets no catalog
+    // (it does not delegate), so the section costs tokens only in the parent.
+    if (!childRole) {
+      const catalog = buildCatalog(agents, sessionSkills);
+      if (catalog !== "") event.systemPromptOptions.sections["agent_catalog"] = catalog;
+    }
   });
 
   // Child role: the fine level of enforcement (Q17).
@@ -427,7 +446,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
     label: "Agent",
     description:
       "Delegate a task to an isolated subagent session and get a bounded digest back. Every run reports exact token, cost and elapsed-time figures; a ceiling is opt-in. " +
-      "Background mode is the default: the call returns a jobId immediately and you are woken with the digest when the job finishes — do not poll agent-result. " +
+      "Background mode is the default: the call returns a jobId immediately and you are woken with the digest when the job finishes — do not poll agent-result. After starting a job, end your turn and wait; do not narrate progress. " +
       "Available agents: scout (read-only codebase exploration), worker (general-purpose default, no domain), reviewer (read-only code review). " +
       "Use /agents to list all available agents.",
     parameters: Type.Object({
@@ -459,15 +478,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
                     "Model for this step only, as provider/model-id. Overrides the call, the agent and the parent session.",
                 }),
               ),
-              maxTokens: Type.Optional(
-                Type.Number({
-                  description:
-                    "Per-child token ceiling; overrides the call-level ceiling. The child gets one grace turn to wrap up, so the final figure can exceed it. Omit for unlimited.",
-                }),
-              ),
-              maxCostUsd: Type.Optional(
-                Type.Number({ description: "Per-child USD ceiling; overrides the call-level ceiling." }),
-              ),
             },
             { required: ["task"] },
           ),
@@ -492,15 +502,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
                     "Model for this step only, as provider/model-id. Overrides the call, the agent and the parent session.",
                 }),
               ),
-              maxTokens: Type.Optional(
-                Type.Number({
-                  description:
-                    "Per-child token ceiling; overrides the call-level ceiling. The child gets one grace turn to wrap up, so the final figure can exceed it. Omit for unlimited.",
-                }),
-              ),
-              maxCostUsd: Type.Optional(
-                Type.Number({ description: "Per-child USD ceiling; overrides the call-level ceiling." }),
-              ),
             },
             { required: ["task"] },
           ),
@@ -512,18 +513,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
         Type.String({
           description:
             "Model for every step in this call, as provider/model-id. A step's own `model` wins; absent inherits the agent's model or the parent session's.",
-        }),
-      ),
-      maxTokens: Type.Optional(
-        Type.Number({
-          description:
-            "Per-child token ceiling; the default ceiling for every step in this call. A step's own `maxTokens` wins over it. The session ceiling (`--agent-max-tokens`) remains the total and clamps each child to what is left.",
-        }),
-      ),
-      maxCostUsd: Type.Optional(
-        Type.Number({
-          description:
-            "Per-child USD ceiling; the default ceiling for every step in this call. A step's own `maxCostUsd` wins over it. The session ceiling (`--agent-max-cost-usd`) remains the total and is enforced only when the provider reports cost.",
         }),
       ),
       timeoutMs: Type.Optional(
@@ -551,9 +540,10 @@ export default function agentExtension(pi: ExtensionAPI): void {
     promptSnippet: "agent: delegate to an isolated subagent with a hard cost ceiling",
     promptGuidelines: [
       "Use agent when a task would flood the context with exploration or produce a large diff.",
-      "Every agent call reports tokens, cost and elapsed time; check them before starting more work.",
+      "Every agent call reports tokens, cost and elapsed time.",
       "Do not poll agent-result: a background job wakes you with its digest when it finishes.",
       "Call /agents to see the full list of available agents before choosing one.",
+      "After the tool result returns, wait for the user's next message; do not start new work on your own.",
     ],
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -598,7 +588,8 @@ export default function agentExtension(pi: ExtensionAPI): void {
           plan.model ??
           agent?.model ??
           (parentModel === undefined ? undefined : `${parentModel.provider}/${parentModel.model}`);
-        const { provider, model: modelId } = splitModel(model ?? "");
+        if (model === undefined) return;
+        const { provider, model: modelId } = splitModel(model);
         appendChildUsage(pi, outcome.usage, provider, modelId, outcome.label);
       }
 
@@ -657,7 +648,18 @@ export default function agentExtension(pi: ExtensionAPI): void {
         const jobId = generateJobId();
         const jobSteps: BriefOutcome[] = [];
         if (jobsSize() >= MAX_JOBS) {
-          deleteOldestJob();
+          // Never evict a running job: its controller is still live and aborting it
+          // would orphan the child. Skip running jobs and, if every job is running,
+          // refuse the new job instead of evicting.
+          const oldest = allJobs().find(([, job]) => job.status !== "running");
+          if (oldest === undefined) {
+            return {
+              content: [{ type: "text", text: `agent: job queue at capacity (${MAX_JOBS}); refusing new job` }],
+              details: {},
+              isError: true,
+            };
+          }
+          deleteJob(oldest[0]);
         }
         const controller = new AbortController();
         // The job's clock starts here, so its report can name the duration (Q107).
@@ -755,7 +757,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
           content: [
             {
               type: "text",
-              text: `agent: job ${jobId} started (background); you will be woken with the digest when it finishes — do not poll agent-result`,
+              text: `agent: job ${jobId} started (background); you will be woken with the digest when it finishes — do not poll agent-result. End your turn now; do not narrate progress.`,
             },
           ],
           details: {},

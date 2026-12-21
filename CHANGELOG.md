@@ -2,6 +2,62 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.8] — 2026-12-21
+
+### Added
+- **The agent catalog lists every armable skill (Q75).** The `agent_catalog` system-prompt
+  section now names each non-manual skill with a one-line description (capped at 90
+  characters, no file path) and states the rule: arm a skill by name with
+  `agent({skills: [...]})` and do not read its file in the main session — the child reads
+  it. Before this, the model had to hunt for skills and copied their full text into the
+  main context, which is the expensive failure mode the section exists to prevent. Manual
+  skills are listed separately and stay armable only when the user's message names them.
+- **The catalog is parent-only.** A child process gets no `agent_catalog` section: it does
+  not delegate, so the section would only spend tokens per child and tempt nested
+  delegation.
+
+### Changed
+- **The model can no longer set a budget (Q84).** `maxTokens` and `maxCostUsd` are removed
+  from the `agent` tool schema at every level — the call, `tasks[]` and `chain[]`. A live
+  run showed the model passing a ceiling on its own, which aborted the first child. Limits
+  now come only from `--agent-max-tokens` / `--agent-max-cost-usd` or the agent's
+  `max_tokens` / `max_cost_usd` frontmatter. Programmatic callers still reach the same
+  fields at runtime.
+- **The shared session timer resets per batch.** After a cancel clears every step, the next
+  batch starts the clock at zero; a step that joins a batch still running keeps the
+  original start, so the figure never jumps mid-batch.
+- **Running rows no longer show per-step elapsed time.** Every step in a `tasks[]` call
+  starts at the same moment, so the per-row figure was identical and added nothing; done
+  rows keep their elapsed time.
+- **The model is told to end its turn after starting a job.** The tool description, the
+  prompt guidelines and the background return text all say to wait for the digest and not
+  narrate progress.
+
+### Fixed
+- **A failed step no longer leaks session budget.** The 2 500-token reservation was released
+  only after a successful child; a throw from `createClient` or `runChild` skipped the
+  release and permanently consumed headroom. It is now released in `finally`.
+- **`MAX_JOBS` eviction never drops a running job.** At the cap, the oldest non-running job
+  is evicted; when every job is running, the new job is refused instead of orphaning a live
+  child.
+- **Duplicate step labels are rejected.** Two steps with one label made usage and model
+  attribution land on the first match; `planBrief` now refuses a duplicate with the label
+  and the field.
+- **Child usage is not recorded without a model.** When no model resolved, the record
+  carried an empty provider and model; the record is now skipped.
+- **`JOB_STATUSES` no longer carries `accepted`.** No job store or durable record can
+  produce it, so the output schema and the in-memory store now agree.
+- **Dead exports removed from `live.ts`.** `startStepTickerIfNeeded` and `sessionStarted`
+  were exported and never used.
+- **The harness header names the right count.** It said twenty-two scenarios; there are
+  twenty-eight.
+- **`tests/fork-verify.test.ts` no longer spells out the personal email** in its test
+  description; the assertion is unchanged.
+
+### Docs
+- `CONTRIBUTING.md` layer map gains rows for `src/jobs.ts` and `src/live.ts`.
+- `README.md` describes the catalog's skill list and the "arm by name, do not read" rule.
+
 ## [1.0.7] — 2026-12-21
 
 ### Added

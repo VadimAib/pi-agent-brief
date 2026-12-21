@@ -56,7 +56,7 @@ describe("TD-privacy-1 — author field in package.json (Config)", () => {
 
 /** TD-privacy-2 — no personal email in SECURITY.md. */
 describe("TD-privacy-2 — email in SECURITY.md (Config)", () => {
-  it("has no personal email address (tribebia@gmail.com)", () => {
+  it("has no personal email address", () => {
     expect(security).not.toMatch(/tribebia@gmail\.com/);
   });
 });
