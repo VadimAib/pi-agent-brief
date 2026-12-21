@@ -9,7 +9,7 @@ import type { AgentConfig } from "../src/agents.ts";
 import { emptyBudget } from "../src/budget.ts";
 import type { RunOutcome, RunRequest } from "../src/runner.ts";
 import type { BriefOutcome } from "../src/result.ts";
-import { isWriterAgent, isWriterStep, MAX_STEPS, executePlan, planBrief, type DispatchDeps } from "../src/tool.ts";
+import { isWriterAgent, isWriterStep, MAX_STEPS, executePlan, normalizeToolArgs, planBrief, type DispatchDeps } from "../src/tool.ts";
 
 function agent(name: string, extra: Partial<AgentConfig> = {}): AgentConfig {
   return {
@@ -126,6 +126,36 @@ describe("planBrief: tasks and chain", () => {
 
   it("rejects a non-array", () => {
     expect(planBrief({ tasks: "a" })).toEqual({ error: '"tasks" must be an array' });
+  });
+
+  describe("normalizeToolArgs (prepareArguments)", () => {
+    it("parses a JSON-string tasks array", () => {
+      const repaired = normalizeToolArgs({ tasks: '[{"task":"x"}]' });
+      expect(planBrief(repaired)).toEqual({
+        plan: { mode: "tasks", steps: [{ agent: "worker", task: "x", label: "worker-1" }] },
+      });
+    });
+
+    it("parses chain and skills too", () => {
+      const repaired = normalizeToolArgs({ chain: '[{"task":"a"}]', skills: '["review-arch"]' }) as Record<string, unknown>;
+      expect(repaired.chain).toEqual([{ task: "a" }]);
+      expect(repaired.skills).toEqual(["review-arch"]);
+    });
+
+    it("leaves a non-JSON string for validation to reject", () => {
+      const input = { tasks: "not json" };
+      expect(normalizeToolArgs(input)).toBe(input);
+    });
+
+    it("returns the same object when nothing needs repair", () => {
+      const input = { tasks: [{ task: "x" }] };
+      expect(normalizeToolArgs(input)).toBe(input);
+    });
+
+    it("ignores non-object input", () => {
+      expect(normalizeToolArgs(undefined)).toBeUndefined();
+      expect(normalizeToolArgs([1, 2])).toEqual([1, 2]);
+    });
   });
 
   it("rejects more steps than the ceiling", () => {

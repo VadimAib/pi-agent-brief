@@ -343,3 +343,41 @@ export function describeDecision(
   const { action, resource } = decision.rule;
   return `${verdict} ${request.action} on ${target} by permissions[${decision.ruleIndex}] {action: "${action}", resource: "${resource}"}`;
 }
+
+/**
+ * The `tool_call` hook's decision, extracted from `index.ts` (Q104/Q111).
+ *
+ * Returns a block reason when the call must be stopped, or `undefined` to let it through.
+ * A set-but-unusable rules file blocks everything: silently running with no rules would be
+ * a permission bypass, which is the worst possible failure for this module.
+ */
+export function enforceToolCall(
+  rules: readonly PermissionRule[],
+  rulesError: string | undefined,
+  event: { toolName: string; input: unknown },
+  cwd: string,
+): { block: true; reason: string } | undefined {
+  if (rulesError !== undefined) {
+    return { block: true, reason: `permission rules are unusable: ${rulesError}` };
+  }
+  if (rules.length === 0) return undefined;
+
+  const input =
+    typeof event.input === "object" && event.input !== null
+      ? (event.input as Record<string, unknown>)
+      : {};
+  const path = typeof input.path === "string" ? input.path : undefined;
+  const command = typeof input.command === "string" ? input.command : undefined;
+  const resource = path ?? command;
+  if (resource === undefined) return undefined;
+
+  const request: PermissionRequest = {
+    action: event.toolName,
+    resource,
+    kind: path !== undefined ? "path" : "command",
+    cwd,
+  };
+  const decision = evaluatePermission(rules, request);
+  if (decision.effect !== "deny") return undefined;
+  return { block: true, reason: describeDecision(decision, request) };
+}

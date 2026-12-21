@@ -9,8 +9,8 @@
 import type { CustomEntry, EntryRenderOptions, Skill, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentConfig } from "./agents.ts";
-import { UNLIMITED, formatCost, formatTokens } from "./budget.ts";
-import { formatDuration, type BriefDetails, type BriefStatus, type BriefStructured } from "./result.ts";
+import { UNLIMITED, ceilingOrNull, formatCost, formatTokens } from "./budget.ts";
+import { formatDuration, type BriefDetails, type BriefOutcome, type BriefStatus } from "./result.ts";
 
 /**
  * The arguments a renderer may see. Deliberately loose: the renderer runs before
@@ -140,6 +140,25 @@ export const STEP_PREVIEW_CHARS = 1_000;
 export function stepPreview(text: string): { preview: string; previewTruncated: boolean } {
   if (text.length <= STEP_PREVIEW_CHARS) return { preview: text, previewTruncated: false };
   return { preview: text.slice(0, STEP_PREVIEW_CHARS), previewTruncated: true };
+}
+
+/** Turn a finished step into the display block's data (Q80). */
+export function buildStepEntry(outcome: BriefOutcome): StepEntry {
+  const { preview, previewTruncated } = stepPreview(outcome.text);
+  return {
+    label: outcome.label,
+    status: outcome.status,
+    durationMs: outcome.durationMs,
+    tokens: outcome.tokens,
+    maxTokens: ceilingOrNull(outcome.maxTokens),
+    cost: outcome.cost,
+    contextPercent: outcome.contextPercent,
+    sessionFile: outcome.sessionFile,
+    sessionRemaining: outcome.sessionRemaining,
+    preview,
+    previewTruncated,
+    ...(outcome.budgetReason === undefined ? {} : { budgetReason: outcome.budgetReason }),
+  };
 }
 
 /** The text of one child's block: the envelope, the budget reason, then the preview when expanded. */

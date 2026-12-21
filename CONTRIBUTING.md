@@ -24,9 +24,12 @@ argument; reverse calls are not allowed.
 | Module | Job |
 |---|---|
 | `src/index.ts` | wiring and lifecycle only; no logic, no I/O of its own |
-| `src/tool.ts` | schema, mode validation, dispatch; never spawns a process |
+| `src/schema.ts` | the two tools' JSON schemas; pure data |
+| `src/agent-tool.ts` | the `agent` tool body: plan validation, background/foreground split, job lifecycle, envelope; takes an `AgentToolRuntime` |
+| `src/agent-result-tool.ts` | the `agent-result` tool body; reads the job store, never dispatches |
+| `src/tool.ts` | mode validation, dispatch; never spawns a process |
 | `src/runner.ts` | the only module allowed to touch `RpcClient` or a child process |
-| `src/permissions.ts` | pure rule evaluation plus `realpath`; shared by parent and child |
+| `src/permissions.ts` | pure rule evaluation plus `realpath` and `enforceToolCall`; shared by parent and child |
 | `src/budget.ts` | pure arithmetic over accumulated usage; no process or clock access |
 | `src/records.ts` | the only module calling `pi.appendUsage` / `pi.appendEntry` |
 | `src/result.ts` | truncation, envelope, `outputSchema`; pure formatting |
@@ -34,6 +37,7 @@ argument; reverse calls are not allowed.
 | `src/agents.ts`, `src/skills.ts` | resolution and validation; no side effects |
 | `src/jobs.ts` | background job store: `BriefJob`, `jobs` Map, job lifecycle; extracted from `index.ts` (Q104) |
 | `src/live.ts` | live step widget: `ActiveStep`, `onStepStart/End`, `renderStepWidget`, progress ticker; extracted from `index.ts` (Q104) |
+| `src/wake.ts` | background-job wake-up: debounce, busy/dialog gates, quiet-after-abort (Q108) |
 
 `budget.ts` never imports `runner.ts`; `ui.ts` never imports `tool.ts`.
 

@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RpcClient, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig, ThinkingLevel } from "./agents.ts";
 import { emptyBudget, recordUsage, addUsage, type BudgetScope, type BudgetState, type UsageTotals } from "./budget.ts";
 import { parsePermissionRules, type PermissionRule } from "./permissions.ts";
@@ -215,6 +216,42 @@ export function resolveChildThinking(
   parent: ParentDefaults,
 ): ThinkingLevel | undefined {
   return agent.thinking ?? parent.thinking;
+}
+
+/**
+ * The parent's physical model, for a child that inherits it (Q106).
+ *
+ * With `pi-thinking-shift`, the parent runs on a virtual model (`api: "pi-virtual"`), and
+ * passing that to a child fails with `Unknown provider "auto"`. A virtual model is replaced
+ * by the physical model recorded on the last assistant message; a physical parent model
+ * passes through unchanged.
+ */
+export function inheritedModel(
+  ctx: ExtensionContext,
+): { provider: string; model: string } | undefined {
+  const current = ctx.model;
+  if (current === undefined) return undefined;
+  if (current.api !== "pi-virtual") return { provider: current.provider, model: current.id };
+
+  const branch = ctx.sessionManager.getBranch() as Array<{
+    type?: string;
+    message?: { role?: string; provider?: string; model?: string };
+  }>;
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (entry?.type !== "message") continue;
+    const message = entry.message;
+    if (message?.role !== "assistant") continue;
+    if (
+      typeof message.provider === "string" &&
+      message.provider !== "" &&
+      typeof message.model === "string" &&
+      message.model !== ""
+    ) {
+      return { provider: message.provider, model: message.model };
+    }
+  }
+  return undefined;
 }
 
 /**

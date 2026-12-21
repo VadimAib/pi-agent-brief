@@ -13,7 +13,7 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BudgetScope } from "./budget.ts";
-import { formatDuration, type BriefOutcome } from "./result.ts";
+import { formatDuration } from "./result.ts";
 
 /** One child's live state, populated by `onStepStart`/`onStepEnd`. */
 export interface ActiveStep {
@@ -43,9 +43,20 @@ let sessionStartedAt: number | undefined;
 let uiContext: ExtensionContext | undefined;
 let stepTicker: ReturnType<typeof setInterval> | undefined;
 let currentSessionLimits: BudgetScope = { maxTokens: Infinity };
+/**
+ * The durable session spend, seeded from `sessionCounter.state.tokens` by `src/index.ts`.
+ * The widget's footer is a session total, not a per-call total: without this the header
+ * reset to zero on every call while the persisted budget kept growing.
+ */
+let sessionTotal = 0;
 
 export function setSessionLimits(limits: BudgetScope): void {
   currentSessionLimits = limits;
+}
+
+/** Seed the footer with the cumulative session spend (before a batch and after each fold). */
+export function setSessionSpent(tokens: number): void {
+  sessionTotal = Number.isFinite(tokens) && tokens > 0 ? tokens : 0;
 }
 
 /** The widget key: one row per running or finished child (Q87). */
@@ -78,7 +89,9 @@ export function onStepEnd(
     ...step,
     status: "done",
     finishedAt: Date.now(),
-    tokens,
+    // A cancelled step arrives with no final figure; keep the live count instead of
+    // dropping the step's spend from the footer.
+    tokens: tokens ?? step.tokens,
     ...(contextPercent === undefined ? {} : { contextPercent }),
   });
 }
@@ -117,11 +130,18 @@ export function stopStepTicker(): void {
   }
 }
 
-/** Sum of tokens from finished steps in the current call, for the live widget and progress text. */
+/**
+ * The session spend shown in the footer: the durable counter plus the live count of steps
+ * that are still running. A finished step is already folded into `sessionTotal` by
+ * `executePlan` before `onStep` fires, so adding it again would double count — which also
+ * keeps two concurrent batches (a foreground call and a background job) correct.
+ */
 function sessionSpent(): number {
-  let total = 0;
+  let total = sessionTotal;
   for (const step of activeSteps.values()) {
-    if (typeof step.tokens === "number") total += step.tokens;
+    if (step.status === "running" && typeof step.tokens === "number" && Number.isFinite(step.tokens)) {
+      total += step.tokens;
+    }
   }
   return total;
 }
@@ -148,11 +168,13 @@ export function startStepTicker(): void {
 }
 
 /**
- * Draw the live step list: one row per child, running first. Running rows show the
- * label, agent, elapsed time and tokens spent so far. Done rows show the final elapsed
- * time and tokens together: `✓ label · Ns · M tokens`. Elapsed time is shown from the
- * start, not only at completion (Q107): a run that has been going for two minutes must
- * look different from one that started a second ago.
+ * Draw the live step list: one row per child, in the order the steps were started. A row
+ * keeps its position when its child finishes and only its marker changes (`▸` -> `✓`), so
+ * the list reads as a stable roster rather than a queue that drains. Running rows show the
+ * label, agent and tokens spent so far. Done rows show the final elapsed time and tokens
+ * together: `✓ label · Ns · M tokens`. Elapsed time is shown from the start, not only at
+ * completion (Q107): a run that has been going for two minutes must look different from one
+ * that started a second ago.
  *
  * Session limits are read from module state set by `setSessionLimits` (called from
  * `src/index.ts`), so this module has no dependency on the host `pi` API.
@@ -178,15 +200,17 @@ export function renderStepWidget(): void {
   const sessionTime =
     started === undefined ? "" : ` · ${formatDuration(Date.now() - started)}`;
   const rows = [`agent · ${session}${sessionTime}`];
-  for (const step of steps.filter((entry) => entry.status === "running")) {
+  // Insertion order, not grouped by status: a finished row must stay where it started and
+  // only swap `▸` for `✓`. Grouping moved it to the bottom, which read as "it vanished".
+  for (const step of steps) {
     const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
-    rows.push(`▸ ${step.label} (${step.agent})${tokens}`);
-  }
-  for (const step of steps.filter((entry) => entry.status === "done")) {
-    const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
-    const seconds =
-      step.finishedAt === undefined ? "" : ` · ${formatDuration(step.finishedAt - step.startedAt)}`;
-    rows.push(`✓ ${step.label}${seconds}${tokens}`);
+    if (step.status === "running") {
+      rows.push(`▸ ${step.label} (${step.agent})${tokens}`);
+    } else {
+      const seconds =
+        step.finishedAt === undefined ? "" : ` · ${formatDuration(step.finishedAt - step.startedAt)}`;
+      rows.push(`✓ ${step.label}${seconds}${tokens}`);
+    }
   }
   try {
     ctx.ui.setWidget(STEP_WIDGET_KEY, rows);
@@ -205,16 +229,26 @@ export function renderProgressText(): string {
     currentSessionLimits.maxTokens === Infinity
       ? "no ceiling"
       : `${Math.max(0, currentSessionLimits.maxTokens - spent)} left`;
-  const running = [...activeSteps.values()].filter((s) => s.status === "running");
+  const steps = [...activeSteps.values()];
+  const running = steps.filter((s) => s.status === "running");
   const parts: string[] = [];
   if (running.length > 0) {
     parts.push(`${running.length} agent(s) running`);
-    for (const step of running) {
-      const forMs = formatDuration(Date.now() - step.startedAt);
-      parts.push(`${step.label} (${step.agent}): ${forMs}`);
-    }
   } else {
     parts.push("no agents running");
+  }
+  // Finished steps stay in the summary until the batch is cleared, so the line reports the
+  // whole batch rather than only what is still moving.
+  for (const step of steps) {
+    if (step.status === "running") {
+      parts.push(`${step.label} (${step.agent}): ${formatDuration(Date.now() - step.startedAt)}`);
+    } else {
+      const took =
+        step.finishedAt === undefined
+          ? ""
+          : ` in ${formatDuration(step.finishedAt - step.startedAt)}`;
+      parts.push(`✓ ${step.label}${took}`);
+    }
   }
   parts.push(
     spent > 0

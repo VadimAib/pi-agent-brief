@@ -5,8 +5,8 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, jobReportText, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
-import type { BriefDetails } from "../src/result.ts";
+import { agentsListing, buildCatalog, buildStepEntry, jobReportText, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
+import type { BriefDetails, BriefOutcome } from "../src/result.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
   return {
@@ -290,5 +290,27 @@ describe("per-child display block (Q80)", () => {
     const long = "x".repeat(1_500);
     expect(stepPreview(long)).toEqual({ preview: "x".repeat(1_000), previewTruncated: true });
     expect(stepPreview("short")).toEqual({ preview: "short", previewTruncated: false });
+  });
+});
+
+describe("buildStepEntry (Q80)", () => {
+  it("maps an outcome to the display block, with a bounded preview", () => {
+    const outcome: BriefOutcome = {
+      label: "scout-1",
+      status: "ok",
+      durationMs: 1_200,
+      tokens: 500,
+      maxTokens: Infinity,
+      cost: 0.01,
+      contextPercent: 12,
+      sessionFile: "/s.jsonl",
+      sessionRemaining: 100,
+      text: "x".repeat(1_200),
+    };
+    const entry = buildStepEntry(outcome);
+    expect(entry.label).toBe("scout-1");
+    expect(entry.maxTokens).toBeNull();
+    expect(entry.previewTruncated).toBe(true);
+    expect(entry.preview.length).toBe(1_000);
   });
 });

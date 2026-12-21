@@ -19,6 +19,7 @@ import {
   matchCommandPattern,
   matchPathPattern,
   parsePermissionRules,
+  enforceToolCall,
   type PermissionRequest,
   type PermissionRule,
 } from "../src/permissions.ts";
@@ -393,5 +394,33 @@ describe("describeDecision", () => {
     expect(describeDecision(decision, request)).toBe(
       `allowed read on ${join(ABSENT, "src", "a.ts")}: no rule matched`,
     );
+  });
+});
+
+describe("enforceToolCall (the tool_call hook)", () => {
+  const denyRead: PermissionRule = { action: "read", resource: "**", effect: "deny" };
+
+  it("blocks everything when the rules file is unusable", () => {
+    const verdict = enforceToolCall([], "rules.json is corrupt", { toolName: "read", input: { path: "/x" } }, BASE);
+    expect(verdict?.block).toBe(true);
+    expect(verdict?.reason).toContain("unusable");
+  });
+
+  it("lets a call through when there are no rules", () => {
+    expect(enforceToolCall([], undefined, { toolName: "read", input: { path: "/x" } }, BASE)).toBeUndefined();
+  });
+
+  it("blocks a call a deny rule matches", () => {
+    const verdict = enforceToolCall([denyRead], undefined, { toolName: "read", input: { path: join(BASE, "secret.txt") } }, BASE);
+    expect(verdict?.block).toBe(true);
+    expect(verdict?.reason).toContain("denied");
+  });
+
+  it("lets a call through when the rule does not match", () => {
+    expect(enforceToolCall([denyRead], undefined, { toolName: "bash", input: { command: "ls" } }, BASE)).toBeUndefined();
+  });
+
+  it("lets a call through when it names no path or command", () => {
+    expect(enforceToolCall([denyRead], undefined, { toolName: "read", input: {} }, BASE)).toBeUndefined();
   });
 });

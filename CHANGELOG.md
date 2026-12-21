@@ -2,6 +2,38 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.9] — 2026-12-21
+
+### Added
+- **A JSON-string array is repaired before validation (Q109).** A model that emits `tasks`
+  as a JSON string (`"[{\"task\":\"x\"}]"`) is now parsed by `normalizeToolArgs` in
+  `prepareArguments`, which runs before schema validation. Before this, the validator
+  rejected the call with `tasks.0: expected object, got string` — a message that indexes
+  into the string and names no fix — and `execute` never ran. The public schema stays
+  strict: a string that does not parse is left for validation to reject with
+  `tasks: expected array, got string`.
+
+### Changed
+- **`src/index.ts` is 387 LOC (Q111).** The two tool bodies moved to `src/agent-tool.ts`
+  (397) and `src/agent-result-tool.ts` (159), the schemas to `src/schema.ts` (102), the
+  wake-up lifecycle to `src/wake.ts` (78), `enforceToolCall` to `permissions.ts` and
+  `buildStepEntry` to `ui.ts`. `index.ts` is registration, event handlers, commands and the
+  runtime object — the 350-400 LOC target Q104 set. No behaviour change.
+
+### Fixed
+- **The widget footer is a session total (Q110).** It summed only the current call's steps,
+  so it reset to zero on every call while the persisted budget kept growing. It now starts
+  from the durable counter and adds the steps still running, so two concurrent batches
+  cannot double count.
+- **A finished child's row keeps its position (Q110).** Running rows were rendered first and
+  done rows second, so a finished row jumped to the bottom and read as "it vanished". Rows
+  now render in start order and only swap `▸` for `✓`.
+- **The live token count cannot print `NaN` (Q110).** It used raw `usage.totalTokens` while
+  the authoritative counter used `usageTokens()`; a host that omits `totalTokens` now gets
+  the same fallback in both places.
+- **A cancelled step keeps its tokens (Q110).** `onStepEnd` overwrote the live count with
+  `undefined`, dropping the step's spend from its row.
+
 ## [1.0.8] — 2026-12-21
 
 ### Added

@@ -22,6 +22,7 @@ import {
   checkSessionBudget,
   emptyBudget,
   resolveBudget,
+  usageTokens,
   type BudgetScope,
   type BudgetState,
 } from "./budget.ts";
@@ -602,7 +603,9 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
         client,
         skillPointers: deps.skillPointers(agent, callSkills),
         onUsage: (usage) => {
-          stepLiveTokens += usage.totalTokens;
+          // Same formula as the authoritative counter (`usageTokens`), so a host that omits
+          // `totalTokens` cannot turn the live figure into `NaN`.
+          stepLiveTokens += usageTokens(usage);
           deps.onUsage?.(step.label, stepLiveTokens, index, plan.steps.length);
         },
       });
@@ -703,6 +706,42 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
 function unionStringArrays(a: string[] | undefined, b: string[] | undefined): string[] | undefined {
   if (a === undefined && b === undefined) return undefined;
   return [...new Set([...(a ?? []), ...(b ?? [])])];
+}
+
+/**
+ * Repair a JSON-encoded array before schema validation.
+ *
+ * Models sometimes emit a nested array as a JSON string. Pi's coercion layer turns numeric
+ * strings into numbers and a single value into a one-item array, but it does not parse JSON
+ * text, and validation runs before `execute` — so without this the model sees
+ * `tasks.0: expected object, got string` and cannot recover. Runs in `prepareArguments`,
+ * which keeps the public schema strict (docs/extensions.md: "Keep the public schema strict").
+ *
+ * Only the three array fields are touched. A string that does not parse to an array is left
+ * alone, so validation reports `tasks: expected array, got string` — a message that names the
+ * field and the expected type, unlike the index-into-a-string message it replaces.
+ */
+export function normalizeToolArgs(input: unknown): unknown {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
+  const args = input as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = { ...args };
+  for (const field of ["tasks", "chain", "skills"] as const) {
+    const value = next[field];
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed.startsWith("[")) continue;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        next[field] = parsed;
+        changed = true;
+      }
+    } catch {
+      // Leave the string; validation reports the field and the expected type.
+    }
+  }
+  return changed ? next : input;
 }
 
 /** Re-exported so `index.ts` does not need to know which module owns the accumulator. */
