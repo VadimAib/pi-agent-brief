@@ -10,13 +10,7 @@ import type { CustomEntry, EntryRenderOptions, Theme } from "@earendil-works/pi-
 import { Text } from "@earendil-works/pi-tui";
 import type { AgentConfig } from "./agents.ts";
 import { UNLIMITED, formatCost, formatTokens } from "./budget.ts";
-import type { BriefStatus, BriefStructured } from "./result.ts";
-
-/** What the tool result carries in `details`, so the renderer needs no second lookup. */
-export interface BriefDetails extends BriefStructured {
-  text?: string;
-  stderr?: string;
-}
+import type { BriefDetails, BriefStatus, BriefStructured } from "./result.ts";
 
 /**
  * The arguments a renderer may see. Deliberately loose: the renderer runs before

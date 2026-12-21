@@ -43,7 +43,8 @@ import {
 } from "./runner.ts";
 import { createMentionCache, discoverSkills, planSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
 import { executePlan, isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, planBrief, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
-import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, stepPreview, type BriefDetails, type StepEntry } from "./ui.ts";
+import type { BriefDetails } from "./result.ts";
+import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, stepPreview, type StepEntry } from "./ui.ts";
 import { MAX_JOBS, type BriefJob, generateJobId, setJob, settleJob, getJob, deleteJob, getRunningJobs, jobsSize, deleteOldestJob, restoreJobs } from "./jobs.ts";
 import { setUIContext, onStepStart, onStepEnd, setActiveJob, deleteActiveJob, markStepDoneIfRunning, clearStepWidget, startStepTicker, renderStepWidget, renderProgressText, setSessionLimits, PROGRESS_TICK_MS } from "./live.ts";
 

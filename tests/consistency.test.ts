@@ -11,7 +11,8 @@ import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
 import { envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
 import { isWriterAgent, isWriterStep, type AgentStep } from "../src/tool.ts";
-import { renderCallText, renderResultText, type BriefDetails } from "../src/ui.ts";
+import { renderCallText, renderResultText } from "../src/ui.ts";
+import type { BriefDetails } from "../src/result.ts";
 
 function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
   return {

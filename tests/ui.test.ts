@@ -5,7 +5,8 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, renderCallText, renderResultText, renderStepEntryText, stepPreview, type BriefDetails, type StepEntry } from "../src/ui.ts";
+import { agentsListing, buildCatalog, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
+import type { BriefDetails } from "../src/result.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
   return {

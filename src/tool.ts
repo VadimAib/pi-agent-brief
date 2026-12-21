@@ -387,6 +387,7 @@ function toOutcome(
   run: RunOutcome,
   maxTokens: number,
   sessionRemaining: number | undefined,
+  budgetSource: "call" | "session" | "agent" | "none",
 ): BriefOutcome {
   return {
     label: step.label,
@@ -397,6 +398,7 @@ function toOutcome(
     contextPercent: run.contextPercent,
     sessionFile: run.sessionFile,
     sessionRemaining,
+    budgetSource,
     ...(run.budgetReason === undefined ? {} : { budgetReason: run.budgetReason }),
     ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
     ...(run.usage === undefined ? {} : { usage: run.usage }),
@@ -503,6 +505,20 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       },
     );
 
+    // Protect against the model self-imposing a maxTokens without explicit opt-in.
+    // A call- or step-level ceiling requires either a session ceiling
+    // (--agent-max-tokens) or an agent frontmatter max_tokens; otherwise the model
+    // may be limiting itself without the user's knowledge.
+    if (
+      callLimits.maxTokens !== UNLIMITED &&
+      deps.sessionLimits.maxTokens === UNLIMITED &&
+      agent.maxTokens === undefined
+    ) {
+      return {
+        refused: `maxTokens ${callLimits.maxTokens} set without session ceiling or agent max_tokens; refusing to self-impose a budget. Set --agent-max-tokens or max_tokens in the agent frontmatter to opt in.`,
+      };
+    }
+
     // Individual counter for this child: its spend never touches another child's budget.
     const childCounter: SessionCounter = { state: emptyBudget(), reserved: 0 };
 
@@ -591,6 +607,16 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       sessionSpend.cost = (sessionSpend.cost ?? 0) + run.cost;
     }
 
+    // Where the ceiling came from: call/step args, agent frontmatter, session flag, or none.
+    let budgetSource: "call" | "session" | "agent" | "none" = "none";
+    if (step.maxTokens !== undefined || plan.maxTokens !== undefined) {
+      budgetSource = "call";
+    } else if (agent.maxTokens !== undefined) {
+      budgetSource = "agent";
+    } else if (deps.sessionLimits.maxTokens !== UNLIMITED) {
+      budgetSource = "session";
+    }
+
     return toOutcome(
       step,
       run,
@@ -600,6 +626,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       deps.sessionLimits.maxTokens === UNLIMITED
         ? undefined
         : Math.max(0, deps.sessionLimits.maxTokens - sessionSpend.tokens - reserved()),
+      budgetSource,
     );
   };
 

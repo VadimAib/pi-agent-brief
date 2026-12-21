@@ -12,7 +12,7 @@
  */
 
 import type { BriefOutcome } from "./result.ts";
-import type { BriefDetails } from "./ui.ts";
+import type { BriefDetails } from "./result.ts";
 
 /** One background job's mutable state. */
 export interface BriefJob {

@@ -44,6 +44,8 @@ export interface BriefOutcome {
   /** The child's accumulated usage, so the parent can record it with `appendUsage` (Q85). */
   usage?: UsageTotals;
   text: string;
+  /** Where the token ceiling came from: `call`, `session`, `agent`, or `none` (unlimited). */
+  budgetSource?: "call" | "session" | "agent" | "none";
 }
 
 /** The `structuredContent` shape. `null` rather than `undefined`, because it must be JSON. */
@@ -67,6 +69,18 @@ export interface BriefStructured {
   budgetReason?: string | null;
   /** Why the caller stopped the run; `null` when it did not (T6). */
   stopReason?: string | null;
+  /** Where the token ceiling came from: `call`, `session`, `agent`, or `none` (unlimited). */
+  budgetSource?: "call" | "session" | "agent" | "none";
+}
+
+/**
+ * The tool result's `details` carries this: the structured envelope plus the optional
+ * rendered `text` and `stderr`. It lives in `result.ts` (not `ui.ts`) so the job store
+ * in `jobs.ts` can reference it without importing the renderer (no reverse calls).
+ */
+export interface BriefDetails extends BriefStructured {
+  text?: string;
+  stderr?: string;
 }
 
 /**
@@ -136,7 +150,9 @@ export interface FormattedResult {
 /** One line, positional, stable. Every field is labelled so a missing one is visible. */
 export function envelopeLine(outcome: BriefOutcome): string {
   const context =
-    outcome.contextPercent === undefined ? "ctx=?" : `ctx=${Math.round(outcome.contextPercent)}%`;
+    typeof outcome.contextPercent === "number" && Number.isFinite(outcome.contextPercent)
+      ? `ctx=${Math.round(outcome.contextPercent)}%`
+      : "ctx=?";
   const session = outcome.sessionFile === undefined ? "session=none" : `session=${outcome.sessionFile}`;
   // `left=` is the session headroom after this run, so the model can decide whether to
   // start more work without a second call (Q71). Omitted when the ceiling is unknown.
@@ -147,7 +163,13 @@ export function envelopeLine(outcome: BriefOutcome): string {
     outcome.maxTokens !== UNLIMITED && outcome.tokens > outcome.maxTokens
       ? ` over=+${outcome.tokens - outcome.maxTokens}`
       : "";
-  return `[${outcome.label} ${outcome.status} ${formatTokens(outcome.tokens, outcome.maxTokens)}${over}${left} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
+  const tokens =
+    typeof outcome.tokens === "number" && Number.isFinite(outcome.tokens) ? outcome.tokens : 0;
+  const maxTokens =
+    typeof outcome.maxTokens === "number" && Number.isFinite(outcome.maxTokens)
+      ? outcome.maxTokens
+      : UNLIMITED;
+  return `[${outcome.label ?? "?"} ${outcome.status ?? "?"} ${formatTokens(tokens, maxTokens)}${over}${left} cost=${formatCost(outcome.cost)} ${context} ${session}]`;
 }
 
 /**
@@ -192,7 +214,10 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
       tokens: outcome.tokens,
       maxTokens: ceilingOrNull(outcome.maxTokens),
       cost: outcome.cost ?? null,
-      contextPercent: outcome.contextPercent ?? null,
+      contextPercent:
+      typeof outcome.contextPercent === "number" && Number.isFinite(outcome.contextPercent)
+        ? outcome.contextPercent
+        : null,
       sessionFile: outcome.sessionFile ?? null,
       sessionRemaining: outcome.sessionRemaining ?? null,
       truncated: body.truncated,
@@ -200,6 +225,7 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
         outcome.maxTokens === UNLIMITED ? 0 : Math.max(0, outcome.tokens - outcome.maxTokens),
       budgetReason: outcome.budgetReason ?? null,
       stopReason: outcome.stopReason ?? null,
+      budgetSource: outcome.budgetSource ?? "none",
     },
   };
 }

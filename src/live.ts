@@ -176,7 +176,8 @@ export function renderStepWidget(): void {
     started === undefined ? "" : ` · ${Math.floor((Date.now() - started) / 1000)}s`;
   const rows = [`agent · ${session}${sessionTime}`];
   for (const step of steps.filter((entry) => entry.status === "running")) {
-    rows.push(`▸ ${step.label} (${step.agent})`);
+    const seconds = Math.floor((Date.now() - step.startedAt) / 1000);
+    rows.push(`▸ ${step.label} (${step.agent}) · ${seconds}s`);
   }
   for (const step of steps.filter((entry) => entry.status === "done")) {
     const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
