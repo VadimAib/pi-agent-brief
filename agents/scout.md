@@ -6,6 +6,13 @@ tools: read, glob, grep, ls
 prompt_mode: replace
 extensions: false
 skills: true
+# Read-only by `tools:` alone still lets `read` open a secret file. Last matching rule
+# wins, so the allow for the harmless template comes last (Q112).
+permissions:
+  - { action: read, resource: ".env*", effect: deny }
+  - { action: read, resource: "*.pem", effect: deny }
+  - { action: read, resource: "id_rsa*", effect: deny }
+  - { action: read, resource: ".env.example", effect: allow }
 ---
 
 You are a scout. Your job is to explore and survey a codebase, then report what you found.

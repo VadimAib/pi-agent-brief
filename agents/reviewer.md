@@ -5,7 +5,13 @@ thinking: medium
 tools: read, glob, grep, ls
 prompt_mode: replace
 extensions: false
-skills: [review-checklist]
+skills: true
+# Same secret-file guard as `scout` (Q112).
+permissions:
+  - { action: read, resource: ".env*", effect: deny }
+  - { action: read, resource: "*.pem", effect: deny }
+  - { action: read, resource: "id_rsa*", effect: deny }
+  - { action: read, resource: ".env.example", effect: allow }
 ---
 
 You are a reviewer. Your job is to review code and outputs, then suggest improvements.

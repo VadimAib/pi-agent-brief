@@ -17,12 +17,7 @@
  *     and keeps the first collision it finds (Q38).
  */
 
-import { fileURLToPath } from "node:url";
-import { join } from "node:path";
 import { loadSkills, type ResourceDiagnostic, type Skill } from "@earendil-works/pi-coding-agent";
-
-/** The package's own skill directory, resolved from this module's location. */
-export const PACKAGE_SKILLS_DIR = join(fileURLToPath(new URL("..", import.meta.url)), "skills");
 
 /** The `skills` frontmatter field: inherit, disable, or an explicit allowlist. */
 export type SkillField = true | false | string[];
@@ -143,8 +138,9 @@ export function discoverSkills(
   agentDir: string,
   skillPaths: readonly string[] = [],
 ): SkillDiscovery {
-  // The package's own skills are always available, so agents can arm them by name (Q51).
-  const result = loadSkills({ cwd, agentDir, skillPaths: [...skillPaths, PACKAGE_SKILLS_DIR], includeDefaults: true });
+  // The package ships no skills of its own: only agents. Skills come from the project and
+  // global directories plus any caller-supplied paths (Q51).
+  const result = loadSkills({ cwd, agentDir, skillPaths: [...skillPaths], includeDefaults: true });
   return {
     skills: [...result.skills].sort((a, b) => compareNames(a.name, b.name)),
     diagnostics: result.diagnostics,

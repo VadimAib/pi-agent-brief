@@ -69,7 +69,7 @@ agent({
 
 - `agent` names an agent configuration (defaults to `worker`). The package ships three
   agents — `scout` (read-only exploration), `worker` (general-purpose default) and
-  `reviewer` (read-only review, armed with the `review-checklist` skill). Your own agents
+  `reviewer` (read-only review). Your own agents
   live in `.pi/agents/<name>.md` in the project, or in the global agent directory, and
   shadow a same-named shipped agent. List them with `/agents`. A child inherits the
   parent session's model and thinking level when neither the call, the step nor the agent
@@ -220,7 +220,11 @@ Fields:
   `structuredContent.durationMs` carries the milliseconds
 - `status` — `ok`, `timeout`, `aborted`, or `error`. `aborted` means
   the run was stopped before it finished — by the budget ceiling or by the caller's abort;
-  the body says which when the child had no final message
+  the body says which when the child had no final message. `error` covers a spawn failure,
+  a provider error, and a child that stopped without writing a result: if its last message
+  carried no text (only thinking, or only tool calls), the body says so and keeps whatever
+  earlier text exists, because the run was paid for. A host that reports no message content
+  at all cannot be judged, and stays `ok`
 - `tokens` / `maxTokens` — spend vs. ceiling for this call. `maxTokens` is the *effective*
   ceiling: when the session has less left than the per-call ceiling, it is clamped to what
   remains, so the number here is always the one that was enforced. With no ceiling, the
@@ -319,18 +323,27 @@ are a load error, never ignored.
 
 ## Shipped resources
 
-The package ships three agents, one prompt template and one skill; the host discovers the
-package's `prompts/` and `skills/` directories through `resources_discover`, so nothing has
-to be copied into `.pi/` first.
+The package ships three agents; the host discovers them through its own agent discovery, so
+nothing has to be copied into `.pi/` first. The extension supplies no prompts or skills of
+its own, but it can still use prompts and skills the user has in `.pi/prompts` and
+`.pi/skills`.
 
 - **Agents** — `scout` (read-only exploration), `worker` (general-purpose, no domain: the
-  role goes in the task), `reviewer` (read-only review, armed with the
-  `review-checklist` skill). Project and global agents shadow same-named shipped ones.
-- **`/implement-and-review <task>`** — a prompt template that drives `agent`: a two-step
-  chain (worker implements, reviewer reviews the output), at most two fix rounds, then a
-  report of every envelope line and the open issues.
-- **`review-checklist`** — the skill the reviewer follows: correctness, edge cases, error
-  handling, tests, naming, consistency; one block per issue and a one-line verdict.
+  role goes in the task), `reviewer` (read-only review). Project and global agents shadow
+  same-named shipped ones.
+
+Two details of the shipped frontmatter are worth knowing, because they are the model in use:
+
+- `scout` and `reviewer` carry `permissions` rules that deny reading `.env*`, `*.pem` and
+  `id_rsa*`, and allow `.env.example` last. A tool list alone cannot express that — `read`
+  would otherwise open any secret file — and the rules cost no prompt tokens. Copy the
+  pattern into your own read-only agents.
+- `worker` carries `disallowed_tools: [agent, agent-result]`. It is the one shipped agent
+  with `extensions: true`, so its child loads this extension and would otherwise be able to
+  delegate again: a grandchild's tokens are counted in the child's session, not in the
+  parent's envelope, so the spend would be invisible and the ceiling would not apply.
+  Nested delegation is closed in the shipped agent, not in code — an agent of your own with
+  `extensions: true` can still delegate unless you add the same denylist.
 
 ---
 

@@ -4,14 +4,9 @@
  * Q38 (sorted, so the prompt never depends on discovery order).
  */
 
-import { rmSync, mkdtempSync, readFileSync } from "node:fs";
-import os from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Skill } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { parseAgentFile } from "../src/agents.ts";
-import { createMentionCache, discoverSkills, mentions, planSkills, pointerLine } from "../src/skills.ts";
+import { createMentionCache, mentions, planSkills, pointerLine } from "../src/skills.ts";
 
 function skill(name: string, manual = false): Skill {
   return {
@@ -136,36 +131,5 @@ describe("createMentionCache", () => {
     cache.setPrompt("run sec-audit");
     // Compaction rewrites session.state.messages; the cache never read them.
     expect(cache.mentioned("sec-audit")).toBe(true);
-  });
-});
-
-describe("package-shipped skill (Q51)", () => {
-  it("discovers the bundled review-checklist skill through the package skill directory", () => {
-    const agentDir = mkdtempSync(join(os.tmpdir(), "pi-agent-brief-test-"));
-    try {
-      const repoRoot = fileURLToPath(new URL("..", import.meta.url));
-      const { skills } = discoverSkills(repoRoot, agentDir);
-      expect(skills.map((entry) => entry.name)).toContain("review-checklist");
-    } finally {
-      rmSync(agentDir, { recursive: true, force: true });
-    }
-  });
-
-  it("arms the review-checklist skill for the shipped reviewer agent", () => {
-    const agentDir = mkdtempSync(join(os.tmpdir(), "pi-agent-brief-test-"));
-    try {
-      const repoRoot = fileURLToPath(new URL("..", import.meta.url));
-      const { skills } = discoverSkills(repoRoot, agentDir);
-      const reviewerPath = fileURLToPath(new URL("../agents/reviewer.md", import.meta.url));
-      const parsed = parseAgentFile(reviewerPath, readFileSync(reviewerPath, "utf-8"), "package");
-      if ("error" in parsed) throw new Error(`reviewer agent failed to load: ${parsed.error}`);
-      const plan = planSkills(skills, parsed.agent.skills, undefined, "");
-      expect(plan.armed).toContain("review-checklist");
-      expect(plan.missing).toEqual([]);
-      expect(plan.pointers).toHaveLength(1);
-      expect(plan.pointers[0]).toContain("review-checklist");
-    } finally {
-      rmSync(agentDir, { recursive: true, force: true });
-    }
   });
 });

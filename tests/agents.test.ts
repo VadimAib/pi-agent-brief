@@ -3,12 +3,13 @@
  * rejected, and that the result never depends on filesystem order.
  */
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { discoverAgents, parseAgentFile } from "../src/agents.ts";
+import { evaluatePermission } from "../src/permissions.ts";
 
 const scratch: string[] = [];
 
@@ -280,5 +281,42 @@ describe("discoverAgents", () => {
     const worker = agents.find((agent) => agent.name === "worker");
     expect(worker?.source).toBe("project");
     expect(worker?.description).toBe("project worker");
+  });
+});
+
+describe("shipped agents (Q112)", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+
+  function shipped(name: string) {
+    const path = join(repoRoot, "agents", `${name}.md`);
+    const parsed = parseAgentFile(path, readFileSync(path, "utf-8"), "package");
+    if ("error" in parsed) throw new Error(`${name} failed to load: ${parsed.error}`);
+    return parsed.agent;
+  }
+
+  it("closes nested delegation on worker, the one shipped agent that inherits extensions", () => {
+    const worker = shipped("worker");
+    // `extensions: true` is what gives the child the `agent` tool in the first place.
+    expect(worker.extensions).toBe(true);
+    expect(worker.disallowedTools).toEqual(["agent", "agent-result"]);
+  });
+
+  it("denies secret reads in the two read-only agents and still allows the template", () => {
+    for (const name of ["scout", "reviewer"]) {
+      const agent = shipped(name);
+      expect(agent.tools).toEqual(["read", "glob", "grep", "ls"]);
+      const rules = agent.permissions ?? [];
+      const read = (resource: string) =>
+        evaluatePermission(rules, { kind: "path", action: "read", resource, cwd: repoRoot }).effect;
+      // A pattern with no `/` matches the base name at any depth, so one rule covers a tree.
+      expect(read(".env")).toBe("deny");
+      expect(read("src/.env")).toBe("deny");
+      expect(read(".env.local")).toBe("deny");
+      expect(read("certs/server.pem")).toBe("deny");
+      expect(read("id_rsa")).toBe("deny");
+      // Last matching rule wins, so the harmless template stays readable.
+      expect(read(".env.example")).toBe("allow");
+      expect(read("src/index.ts")).toBe("allow");
+    }
   });
 });

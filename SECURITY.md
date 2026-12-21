@@ -59,8 +59,13 @@ path (Esc) stops the child and preserves its session file for `resume`.
 
 The parent's `--tools` list and the agent's `permissions` are a filter, not a jail. A
 rule set that allows `bash` without a command pattern allows every command. The read-only
-shipped agents (`scout`, `reviewer`) stay inside their tools; `worker` is general-purpose
-and its child inherits the user's full filesystem access.
+shipped agents (`scout`, `reviewer`) stay inside their tools and additionally deny reading
+`.env*`, `*.pem` and `id_rsa*`; `worker` is general-purpose and its child inherits the
+user's full filesystem access. `worker` also carries
+`disallowed_tools: [agent, agent-result]`, so a child cannot delegate again — a grandchild's
+spend would be counted in the child's session, not in the parent's envelope, and the
+parent's ceiling would not bound it. An agent of your own with `extensions: true` can still
+delegate unless you add the same denylist.
 
 `resume` reopens a session file: the rules are re-applied for the new agent, but the
 restored conversation may contain results produced under a different agent's rules.

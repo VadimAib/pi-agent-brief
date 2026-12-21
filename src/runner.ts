@@ -417,16 +417,57 @@ export function assistantUsage(event: unknown): UsageTotals | undefined {
  */
 export function lastAssistantMessage(
   messages: readonly unknown[] | undefined,
-): { stopReason?: unknown; errorMessage?: unknown } | undefined {
+): { stopReason?: unknown; errorMessage?: unknown; content?: unknown } | undefined {
   if (messages === undefined) return undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (typeof message !== "object" || message === null) continue;
-    const record = message as { role?: unknown; stopReason?: unknown; errorMessage?: unknown };
+    const record = message as {
+      role?: unknown;
+      stopReason?: unknown;
+      errorMessage?: unknown;
+      content?: unknown;
+    };
     if (record.role !== "assistant") continue;
     return record;
   }
   return undefined;
+}
+
+/**
+ * Whether the last assistant message carried any text, or `undefined` when the host did not
+ * report its content at all.
+ *
+ * A run that ends on a thinking-only message is a real failure mode: the model stopped
+ * without writing an answer, `getLastAssistantText()` skips the empty message, and the
+ * digest becomes a fragment of an earlier turn. Reporting that as `ok` is a lie that costs
+ * the caller a turn (Q114). `undefined` is the honest answer when there is no content to
+ * inspect — a client that does not expose it, or a message a test built by hand.
+ */
+export function assistantHasText(
+  message: { content?: unknown } | undefined,
+): boolean | undefined {
+  if (message === undefined) return undefined;
+  const content = message.content;
+  if (!Array.isArray(content)) return undefined;
+  for (const block of content) {
+    if (typeof block !== "object" || block === null) continue;
+    const record = block as { type?: unknown; text?: unknown };
+    if (record.type === "text" && typeof record.text === "string" && record.text.trim() !== "") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The body for a run whose last message carried no text (Q114). The fragment is kept: a
+ * child that ran for minutes may still have produced something worth reading, and throwing
+ * it away would hide the work that was paid for.
+ */
+export function noResultBody(text: string): string {
+  const head = "the child stopped without writing a result: its last message carried no text";
+  return text.trim() === "" ? head : `${head}; the text below is from an earlier turn\n\n${text}`;
 }
 
 /**
@@ -637,6 +678,8 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
   let failure: string | undefined;
   /** The last assistant message's `stopReason`/`errorMessage`, when the client exposes it. */
   let modelError: string | undefined;
+  /** True when the last assistant message carried no text at all (Q114). */
+  let lastHadNoText = false;
 
   try {
     // A caller that aborted before the spawn must not pay for a child (Q76).
@@ -679,6 +722,8 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     // A provider error (e.g. 403) does not throw: the child exits 0 with an assistant
     // message whose `stopReason` is `"error"` and whose content is empty. Without this
     // check the run would be reported as `ok` with zero tokens and no digest.
+    // A message that stopped cleanly but carried no text is the same lie in a different
+    // shape: `getLastAssistantText()` skips it, so the digest is an earlier turn (Q114).
     try {
       const messages = await client.getMessages?.();
       const last = lastAssistantMessage(messages);
@@ -687,6 +732,8 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
           typeof last.errorMessage === "string" && last.errorMessage !== ""
             ? last.errorMessage
             : "the model returned an error";
+      } else {
+        lastHadNoText = assistantHasText(last) === false;
       }
     } catch {
       // The client does not expose messages, or is already gone.
@@ -698,6 +745,13 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     }
   }
 
+  // A run that was stopped, timed out or hit its ceiling has its own reason for an empty
+  // body, and that reason is more useful than "no text" (Q114).
+  const noResult =
+    lastHadNoText && !cancelled && !timedOut && budgetVerdict !== "abort"
+      ? noResultBody(text)
+      : undefined;
+
   const status: BriefStatus = failure !== undefined
     ? "error"
     : cancelled
@@ -706,11 +760,11 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
         ? "timeout"
         : budgetVerdict === "abort"
           ? "aborted"
-          : modelError !== undefined
+          : modelError !== undefined || noResult !== undefined
             ? "error"
             : "ok";
 
-  const body = failure ?? modelError ?? text;
+  const body = failure ?? modelError ?? noResult ?? text;
   const outcome: RunOutcome = {
     status,
     // A cancelled run usually has no final message: say why the body is empty.

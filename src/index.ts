@@ -39,7 +39,7 @@ import { readJobRecords, restoreBudget, appendJob } from "./records.ts";
 import { agentToolOutputSchema, type BriefOutcome } from "./result.ts";
 import { RULES_ENV, readRulesFile } from "./runner.ts";
 import { agentResultParameters, agentToolParameters } from "./schema.ts";
-import { createMentionCache, discoverSkills, PACKAGE_SKILLS_DIR } from "./skills.ts";
+import { createMentionCache, discoverSkills } from "./skills.ts";
 import { isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, SYNC_FLAG, normalizeToolArgs, type SessionCounter } from "./tool.ts";
 import type { BriefDetails } from "./result.ts";
 import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, type StepEntry } from "./ui.ts";
@@ -56,9 +56,6 @@ function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
 
 /** This package's entry point, resolved from this module, so the child loads the same code. */
 const EXTENSION_ENTRY = fileURLToPath(new URL("../index.ts", import.meta.url));
-
-/** The package's prompt templates, registered with the host via `resources_discover` (Q51). */
-const PACKAGE_PROMPTS_DIR = fileURLToPath(new URL("../prompts", import.meta.url));
 
 export default function agentExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
@@ -234,12 +231,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
     return payload;
   });
 
-  // The host discovers package-shipped resources via `resources_discover` (Q51):
-  // `/implement-and-review` and the `review-checklist` skill work without any `.pi/` copy.
-  pi.on("resources_discover", async () => ({
-    promptPaths: [PACKAGE_PROMPTS_DIR],
-    skillPaths: [PACKAGE_SKILLS_DIR],
-  }));
 
   pi.on("before_agent_start", async (event) => {
     // Only a user message can name a manual skill; a custom message carries no prompt text.
@@ -320,8 +311,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
     description:
       "Delegate a task to an isolated subagent session and get a bounded digest back. Every run reports exact token, cost and elapsed-time figures; a ceiling is opt-in. " +
       "Background mode is the default: the call returns a jobId immediately and you are woken with the digest when the job finishes — do not poll agent-result. After starting a job, end your turn and wait; do not narrate progress. " +
-      "Available agents: scout (read-only codebase exploration), worker (general-purpose default, no domain), reviewer (read-only code review). " +
-      "Use /agents to list all available agents.",
+      "The agents you can pass are listed in the agent catalog in the parent session's system prompt; /agents shows them in the UI.",
     parameters: agentToolParameters,
     // Runs before schema validation, so a model that emits `tasks` as a JSON string is
     // repaired instead of rejected with `tasks.0: expected object, got string`. The cast is

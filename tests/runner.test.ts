@@ -7,8 +7,10 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
+import { parseAgentFile } from "../src/agents.ts";
 import { emptyBudget, type BudgetScope } from "../src/budget.ts";
 import {
   IDLE_WAIT_MAX_MS,
@@ -16,9 +18,11 @@ import {
   RULES_VERSION,
   WRAP_UP_MESSAGE,
   assistantUsage,
+  assistantHasText,
   buildArgs,
   composePrompt,
   isCheckoutEntry,
+  noResultBody,
   readRulesFile,
   looksLikePiEntry,
   resolveChildModel,
@@ -90,7 +94,9 @@ function fakeClient(events: unknown[], stats: ChildStats = {}): FakeClient {
     startCount: 0,
     stopCount: 0,
     switches: [],
-    messages: [{ role: "assistant", stopReason: "stop", content: [] }],
+    // A realistic clean stop: the last assistant message carries the text `getLastAssistantText`
+    // returns. An empty `content` would mean "the model wrote nothing" (Q114).
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "the digest" }] }],
     idleTimeouts: [],
     async start() {
       client.startCount += 1;
@@ -322,6 +328,44 @@ describe("assistantUsage", () => {
   });
 });
 
+describe("assistantHasText (Q114)", () => {
+  it("is true when any text block carries text", () => {
+    expect(assistantHasText({ content: [{ type: "text", text: "done" }] })).toBe(true);
+    expect(
+      assistantHasText({ content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "done" }] }),
+    ).toBe(true);
+  });
+
+  it("is false when the content has blocks but no text", () => {
+    expect(assistantHasText({ content: [{ type: "thinking", thinking: "x" }] })).toBe(false);
+    expect(assistantHasText({ content: [{ type: "tool_use", name: "read" }] })).toBe(false);
+    expect(assistantHasText({ content: [] })).toBe(false);
+    expect(assistantHasText({ content: [{ type: "text", text: "   " }] })).toBe(false);
+  });
+
+  it("is undefined when there is no content to inspect", () => {
+    expect(assistantHasText(undefined)).toBeUndefined();
+    expect(assistantHasText({})).toBeUndefined();
+    expect(assistantHasText({ content: "not an array" })).toBeUndefined();
+  });
+});
+
+describe("noResultBody (Q114)", () => {
+  it("names the condition when there is no fragment", () => {
+    expect(noResultBody("")).toBe(
+      "the child stopped without writing a result: its last message carried no text",
+    );
+    expect(noResultBody("  \n ")).not.toContain("earlier turn");
+  });
+
+  it("keeps the fragment and says where it came from", () => {
+    const body = noResultBody("partial answer");
+    expect(body).toContain("stopped without writing a result");
+    expect(body).toContain("from an earlier turn");
+    expect(body).toContain("partial answer");
+  });
+});
+
 describe("writeRulesFile / readRulesFile", () => {
   it("round-trips the rules and names them through the environment", () => {
     const rules = [{ action: "*", resource: "*", effect: "deny" as const }];
@@ -502,9 +546,42 @@ describe("runChild", () => {
 
   it("keeps ok when the last assistant message stopped cleanly", async () => {
     const client = fakeClient([]);
+    client.messages = [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] }];
+    const result = await runChild(request(client));
+    expect(result.status).toBe("ok");
+  });
+
+  it("reports error when the last message carried only a thinking block (Q114)", async () => {
+    // The observed failure: a reviewer ran 8m26s, the model stopped without writing an
+    // answer, and `getLastAssistantText()` returned the previous turn's preamble.
+    const client = fakeClient([]);
+    client.messages = [
+      { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "hmm" }] },
+    ];
+    const result = await runChild(request(client));
+    expect(result.status).toBe("error");
+    expect(result.text).toContain("stopped without writing a result");
+    // The fragment is kept: the work was paid for.
+    expect(result.text).toContain("the digest");
+  });
+
+  it("keeps ok when the host reported no content to inspect (Q114)", async () => {
+    // `undefined` is the honest answer when there is nothing to look at; claiming a failure
+    // the host never described would be the same lie in the other direction.
+    const client = fakeClient([]);
     client.messages = [{ role: "assistant", stopReason: "stop" }];
     const result = await runChild(request(client));
     expect(result.status).toBe("ok");
+  });
+
+  it("keeps aborted, not error, when a cancelled run also wrote no text (Q114)", async () => {
+    const client = fakeClient([]);
+    client.messages = [{ role: "assistant", stopReason: "stop", content: [] }];
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runChild(request(client, { signal: controller.signal }));
+    expect(result.status).toBe("aborted");
+    expect(result.text).toContain("stopped by the caller");
   });
 
   it("counts the compaction call's usage, so the spend does not reset (Q86)", async () => {
@@ -702,6 +779,22 @@ describe("buildArgs: the extensions field is enforced (Q45)", () => {
     const args = buildArgs(agent({ extensions: true }), "/work/pi-agent-brief/index.ts", undefined, true);
     expect(args).toContain("-ne");
     expect(args).toContain("--extension");
+  });
+});
+
+describe("the shipped worker's denylist reaches the child CLI (Q113)", () => {
+  it("emits --exclude-tools agent,agent-result from the parsed frontmatter", () => {
+    // The frontmatter test in `tests/agents.test.ts` proves the field parses; this proves it
+    // becomes the flag the host reads, without needing a live child spawn.
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+    const path = join(repoRoot, "agents", "worker.md");
+    const parsed = parseAgentFile(path, readFileSync(path, "utf-8"), "package");
+    if ("error" in parsed) throw new Error(`worker failed to load: ${parsed.error}`);
+
+    const args = buildArgs(parsed.agent);
+    const index = args.indexOf("--exclude-tools");
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(args[index + 1]).toBe("agent,agent-result");
   });
 });
 

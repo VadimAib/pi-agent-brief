@@ -7,7 +7,6 @@
  * the handlers, so no host and no child process are needed.
  */
 
-import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
@@ -88,17 +87,28 @@ describe("/agent-cancel (Q85)", () => {
 });
 
 describe("resources_discover (Q51)", () => {
-  it("hands the package's prompt and skill directories to the host", async () => {
+  it("registers no package prompts or skills — the extension supplies agents only", async () => {
     const { api, handlers } = makeApi();
     agentExtension(api);
 
-    const result = await handlers.resources_discover![0]!();
-    expect(result.promptPaths).toHaveLength(1);
-    expect(result.skillPaths).toHaveLength(1);
-    expect(result.promptPaths[0]).toMatch(/prompts$/);
-    expect(result.skillPaths[0]).toMatch(/skills$/);
-    expect(existsSync(result.promptPaths[0])).toBe(true);
-    expect(existsSync(result.skillPaths[0])).toBe(true);
+    expect(handlers.resources_discover).toBeUndefined();
+  });
+});
+
+describe("agent tool description", () => {
+  it("does not hardcode the shipped agent names, which the catalog already lists", () => {
+    const { api } = makeApi();
+    agentExtension(api);
+
+    const call = api.registerTool.mock.calls.find(([tool]: [{ name: string }]) => tool.name === "agent");
+    expect(call).toBeDefined();
+    const description: string = call![0].description;
+    // The catalog is injected on every request and names the real set, including a user's
+    // own agents. A static list here would go stale the moment one is added or shadowed.
+    for (const name of ["scout", "worker", "reviewer"]) {
+      expect(description).not.toContain(`${name} (`);
+    }
+    expect(description).toContain("agent catalog");
   });
 });
 

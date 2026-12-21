@@ -142,11 +142,11 @@ describe("buildCatalog (Q75)", () => {
 
   it("lists each agent with its tools and default skills", () => {
     const catalog = buildCatalog([
-      { ...agent("reviewer"), tools: ["read", "glob"], skills: ["review-checklist"] },
+      { ...agent("reviewer"), tools: ["read", "glob"], skills: [] },
       { ...agent("worker"), skills: true },
     ]);
     expect(catalog).toContain("Agents (pass to agent({agent: ...})):");
-    expect(catalog).toContain("reviewer  reviewer does things; tools: read, glob; default skills: review-checklist");
+    expect(catalog).toContain("reviewer  reviewer does things; tools: read, glob");
     expect(catalog).toContain("worker    worker does things; tools: all tools");
     expect(catalog).toContain("agent({skills: [...]})");
   });

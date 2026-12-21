@@ -2,6 +2,42 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.10] — 2026-12-21
+
+### Changed
+- **The package ships agents only (Q112).** `prompts/implement-and-review.md` and
+  `skills/review-checklist/SKILL.md` are removed, along with the `resources_discover`
+  handler that bridged them to the host. A prompt template is a workflow opinion and a
+  skill is a prompt fragment; both compete with the user's own `.pi/prompts` and
+  `.pi/skills`, which the host discovers on its own. The extension still uses them:
+  `agent({skills: [...]})` arms any discovered skill by name, and a manual skill still
+  needs the user's mention. `reviewer` lost its `skills: [review-checklist]` allowlist and
+  now carries `skills: true` like the other two shipped agents.
+- **The `agent` tool description no longer names the shipped agents (Q113).** It hardcoded
+  `scout`/`worker`/`reviewer` (178 characters, ~45 tokens per request) while the agent
+  catalog already lists the real set — including a user's own agents. The static list went
+  stale the moment an agent was added or shadowed; the description now points at the
+  catalog.
+
+### Fixed
+- **A child that stopped without writing a result was reported `ok` (Q114).** A `reviewer`
+  child ran 8m26s and 2.19M tokens, ended on a thinking-only message, and the digest was the
+  previous turn's preamble — `getLastAssistantText()` skips the empty final message. If the
+  last assistant message reports content and that content carries no non-empty text block,
+  the status is now `error` and the body names the condition and keeps the fragment. A
+  cancelled, timed-out or budget-aborted run keeps its own status and body. A host that
+  reports no content at all cannot be judged and stays `ok`.
+- **`worker` could delegate again, and the spend was invisible (Q113).** `worker` carries
+  `extensions: true`, so its child loaded this extension and registered the `agent` tool.
+  The parent sums only the child's `message_end` usage, so a grandchild's tokens never
+  reached the envelope, and the child's own session budget started empty. The shipped
+  `worker` now carries `disallowed_tools: [agent, agent-result]`; `--exclude-tools` applies
+  to extension-registered tools, so the tool is gone from the child.
+- **The two read-only agents could read secret files (Q113).** `scout` and `reviewer` were
+  read-only by tool list alone, so `read` could open `.env` or `~/.ssh/id_rsa`. Both now
+  deny `.env*`, `*.pem` and `id_rsa*` and allow `.env.example` last — the documented
+  last-match-wins idiom, at zero prompt cost.
+
 ## [1.0.9] — 2026-12-21
 
 ### Added
