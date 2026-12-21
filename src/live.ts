@@ -144,9 +144,9 @@ export function startStepTicker(): void {
 }
 
 /**
- * Draw the live step list: one row per child, running first. Running rows show only
- * the label and agent (no time, no tokens — the timer is suppressed until completion,
- * per Q104 priority #5). Done rows show elapsed time and tokens together:
+ * Draw the live step list: one row per child, running first. Running rows show the
+ * label, agent and tokens spent so far (no time — the timer is suppressed until
+ * completion, per Q104 priority #5). Done rows show elapsed time and tokens together:
  * `✓ label · Ns · M tokens`.
  *
  * Session limits are read from module state set by `setSessionLimits` (called from
@@ -166,18 +166,16 @@ export function renderStepWidget(): void {
   }
   const spent = sessionSpent();
   const session =
-    spent > 0
-      ? currentSessionLimits.maxTokens === Infinity
-        ? `session ${spent} tokens`
-        : `session ${spent}/${currentSessionLimits.maxTokens} tokens`
-      : "session starting";
+    currentSessionLimits.maxTokens === Infinity
+      ? `session ${spent} tokens`
+      : `session ${spent}/${currentSessionLimits.maxTokens} tokens`;
   const started = sessionStartedAt;
   const sessionTime =
     started === undefined ? "" : ` · ${Math.floor((Date.now() - started) / 1000)}s`;
   const rows = [`agent · ${session}${sessionTime}`];
   for (const step of steps.filter((entry) => entry.status === "running")) {
-    const seconds = Math.floor((Date.now() - step.startedAt) / 1000);
-    rows.push(`▸ ${step.label} (${step.agent}) · ${seconds}s`);
+    const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;
+    rows.push(`▸ ${step.label} (${step.agent})${tokens}`);
   }
   for (const step of steps.filter((entry) => entry.status === "done")) {
     const tokens = step.tokens === undefined ? "" : ` · ${step.tokens} tokens`;

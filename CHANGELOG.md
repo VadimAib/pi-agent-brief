@@ -2,6 +2,21 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.5] — 2026-12-21
+
+### Changed
+- **Subagent progress rendering UX (revises 1.0.3).** Running step rows now also show the
+  tokens spent so far (`▸ architecture review (reviewer) · 0 tokens`), so the shared
+  session counter (`agent · session N/M tokens`) is visible from the start and individual
+  token counts appear per step. Done rows keep final elapsed time with tokens
+  (`✓ label · Ns · M tokens`). The `session starting` placeholder is removed — the session
+  line always shows tokens.
+
+- **No empty `undefined` envelope.** `renderStepEntryText` returns an empty string when a
+  step's `label` or `status` is still unknown, so a block like
+  `[undefined undefined tokens=undefined ...]` never appears while children are starting.
+  A finished step's block is appended already filled in and renders on its own (Q80).
+
 ## [1.0.3] — 2026-12-20
 
 ### Changed

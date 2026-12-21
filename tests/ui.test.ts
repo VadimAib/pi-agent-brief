@@ -195,6 +195,12 @@ describe("per-child display block (Q80)", () => {
     );
   });
 
+  it("renders nothing when label or status is still unknown (no undefined envelope)", () => {
+    expect(renderStepEntryText(entry({ label: undefined }), false)).toBe("");
+    expect(renderStepEntryText(entry({ status: undefined }), false)).toBe("");
+    expect(renderStepEntryText(entry({ label: undefined, status: undefined }), true)).toBe("");
+  });
+
   it("shows the overshoot and the budget reason", () => {
     const text = renderStepEntryText(
       entry({ status: "aborted", tokens: 14_610, maxTokens: 4_000, budgetReason: "still over after the grace turn" }),

@@ -127,6 +127,11 @@ export function stepPreview(text: string): { preview: string; previewTruncated: 
 
 /** The text of one child's block: the envelope, the budget reason, then the preview when expanded. */
 export function renderStepEntryText(entry: StepEntry, expanded: boolean): string {
+  // A step whose label or status is not yet known renders nothing: an empty envelope
+  // like `[undefined undefined tokens=undefined ...]` carries no information and only
+  // appears while children are still starting. Once a step finishes its entry is
+  // appended already filled in, so the filled block shows on its own (Q80).
+  if (entry.label === undefined || entry.status === undefined) return "";
   const context =
     entry.contextPercent === undefined ? "ctx=?" : `ctx=${Math.round(entry.contextPercent)}%`;
   const session = entry.sessionFile === undefined ? "session=none" : `session=${entry.sessionFile}`;
