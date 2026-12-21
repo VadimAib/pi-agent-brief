@@ -1,6 +1,6 @@
 {
   "name": "pi-agent-brief",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "type": "module",
   "description": "Subagent delegation with a hard cost ceiling: brief an isolated agent, get a bounded digest back.",
   "license": "MIT",
