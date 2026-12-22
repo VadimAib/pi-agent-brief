@@ -2,6 +2,29 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.0.12] — 2026-12-21
+
+### Fixed
+- **`prepareArguments` repairs bare task texts and malformed JSON arrays (Q116).** Q109 parsed a JSON-string `tasks`/`chain` array, but three deformations still reached validation: a bare list of task texts `["read src","check types"]`, a malformed JSON string `[{task: 'x'}]` (single quotes, unquoted keys), and a lone object `{task:"x"}` (already handled by pi-schema coercion). `normalizeToolArgs` now (1) parses a JSON-string array and converts every plain string element into `{task: "<text>"}`, (2) does the same for an already-array value, and (3) leaves a non-JSON string untouched so validation reports `tasks: expected array, got string`. `skills` keeps its original behavior (JSON-string → array of names only). ~30 LOC in `src/tool.ts`, all parent-side. Pinned by `tests/tool.test.ts` and a `prepareArguments → validation → planBrief` pipeline describe.
+
+## [1.0.11] — 2026-12-21
+
+### Fixed
+- **The agent catalog now shows a call the tool accepts (Q115).** The section the model
+  reads to learn what it can launch opened with `Agents (pass to agent({agent: ...})):` —
+  a call `planBrief` rejects with `exactly one of "task", "tasks" or "chain" is
+  required`. It now opens with the three real shapes:
+  `agent({task: "..."}) | agent({tasks: [{task: "..."}]}) | agent({chain: [{task: "..."}]})`,
+  and the arm-a-skill sentence shows a complete call instead of a fragment. The catalog
+  grows 1274 -> 1416 characters (~35 tokens), parent-only, so no child pays it. The shapes
+  are exported as `CALL_SHAPES` and every one is fed to `planBrief` by
+  `tests/consistency.test.ts`, so an example that is rejected fails a test.
+- **A malformed `tasks`/`chain` is named in the call line (Q115).** `renderCallText` fell
+  through to single mode whenever `tasks` was not an array, so a model that sent `tasks` as
+  a JSON string saw its call rendered as `agent worker ""` — a plausible line that hid the
+  defect. It now renders `agent tasks <malformed: string>`, naming the field and the JSON
+  type.
+
 ## [1.0.10] — 2026-12-21
 
 ### Changed

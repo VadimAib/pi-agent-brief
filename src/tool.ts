@@ -708,12 +708,47 @@ function unionStringArrays(a: string[] | undefined, b: string[] | undefined): st
   return [...new Set([...(a ?? []), ...(b ?? [])])];
 }
 
+/** Turn a plain task text into the one-field object `planBrief` requires. */
+function asTaskObject(entry: unknown): unknown {
+  if (typeof entry === "string" && entry.trim() !== "") return { task: entry.trim() };
+  return entry;
+}
+
+/**
+ * Normalize a `tasks`/`chain` value: a JSON string is parsed, then every plain string in the
+ * array becomes `{task: "<text>"}`. A non-array, a non-JSON string, or an array that needs
+ * no changes is returned untouched.
+ */
+function normalizeStepList(value: unknown): unknown {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith("[")) return value;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
+    if (!Array.isArray(parsed)) return value;
+    // A successfully parsed JSON string always becomes an array, even when no element
+    // needed rewriting — the caller needs to know a repair happened.
+    return parsed.map(asTaskObject);
+  }
+  if (Array.isArray(value)) {
+    const normalized = value.map(asTaskObject);
+    // Return the original when nothing changed, so callers can detect "no repair needed".
+    return normalized.every((entry, index) => entry === value[index]) ? value : normalized;
+  }
+  return value;
+}
+
 /**
  * Repair a JSON-encoded array before schema validation.
  *
- * Models sometimes emit a nested array as a JSON string. Pi's coercion layer turns numeric
- * strings into numbers and a single value into a one-item array, but it does not parse JSON
- * text, and validation runs before `execute` — so without this the model sees
+ * Models sometimes emit a nested array as a JSON string, or a bare list of task texts
+ * instead of `{task: "..."}` objects. Pi's coercion layer turns numeric strings into
+ * numbers and a single value into a one-item array, but it does not parse JSON text, and
+ * validation runs before `execute` — so without this the model sees
  * `tasks.0: expected object, got string` and cannot recover. Runs in `prepareArguments`,
  * which keeps the public schema strict (docs/extensions.md: "Keep the public schema strict").
  *
@@ -728,17 +763,26 @@ export function normalizeToolArgs(input: unknown): unknown {
   const next: Record<string, unknown> = { ...args };
   for (const field of ["tasks", "chain", "skills"] as const) {
     const value = next[field];
-    if (typeof value !== "string") continue;
-    const trimmed = value.trim();
-    if (!trimmed.startsWith("[")) continue;
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        next[field] = parsed;
-        changed = true;
+    if (field === "skills") {
+      if (typeof value !== "string") continue;
+      const trimmed = value.trim();
+      if (!trimmed.startsWith("[")) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
       }
-    } catch {
-      // Leave the string; validation reports the field and the expected type.
+      if (!Array.isArray(parsed)) continue;
+      next[field] = parsed;
+      changed = true;
+      continue;
+    }
+    // tasks / chain
+    const normalized = normalizeStepList(value);
+    if (normalized !== value) {
+      next[field] = normalized;
+      changed = true;
     }
   }
   return changed ? next : input;

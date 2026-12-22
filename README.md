@@ -78,8 +78,13 @@ agent({
   `scout` and `reviewer` do set `thinking` (`low` and `medium`). The model sees
   the full agent list in a `agent_catalog` system-prompt section
   (name, description, tools, default skills), so it can pick an agent without calling
-  `/agents` first. The same section lists every armable skill by name and short
-  description and states the rule: arm a skill by name with `agent({skills: [...]})` and
+  `/agents` first. That section opens with the three call shapes —
+  `agent({task: "..."})`, `agent({tasks: [{task: "..."}]})`, `agent({chain: [{task: "..."}]})`
+  — because it is the only place the model sees one; every shape it prints is fed to
+  `planBrief` by `tests/consistency.test.ts`, so an example the tool would reject fails a
+  test (Q115). The same section lists every armable skill by name and short
+  description and states the rule: arm a skill by name in the same call
+  (`agent({task: "...", skills: ["..."]})`) and
   do not read its file in the main session — the child reads it. Listing the skills there
   is what stops the model from hunting for them and copying a skill's full text into the
   main context, which is the expensive failure mode this section exists to prevent.

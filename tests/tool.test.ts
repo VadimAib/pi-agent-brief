@@ -156,6 +156,39 @@ describe("planBrief: tasks and chain", () => {
       expect(normalizeToolArgs(undefined)).toBeUndefined();
       expect(normalizeToolArgs([1, 2])).toEqual([1, 2]);
     });
+
+    it("turns a JSON-string array of plain task texts into {task} objects", () => {
+      const repaired = normalizeToolArgs({ tasks: '["read src", "check types"]' });
+      expect(planBrief(repaired)).toEqual({
+        plan: {
+          mode: "tasks",
+          steps: [
+            { agent: "worker", task: "read src", label: "worker-1" },
+            { agent: "worker", task: "check types", label: "worker-2" },
+          ],
+        },
+      });
+    });
+
+    it("turns a plain array of task texts into {task} objects", () => {
+      const repaired = normalizeToolArgs(
+        { tasks: ["read src", "check types"] } as Record<string, unknown>,
+      );
+      expect(planBrief(repaired)).toEqual({
+        plan: {
+          mode: "tasks",
+          steps: [
+            { agent: "worker", task: "read src", label: "worker-1" },
+            { agent: "worker", task: "check types", label: "worker-2" },
+          ],
+        },
+      });
+    });
+
+    it("leaves a malformed JSON string unchanged for validation to reject", () => {
+      const input = { tasks: "[{task: 'x'}]" };
+      expect(normalizeToolArgs(input)).toBe(input);
+    });
   });
 
   it("rejects more steps than the ceiling", () => {
@@ -170,6 +203,41 @@ describe("planBrief: tasks and chain", () => {
       error: "tasks[1].task must be a non-empty string",
     });
     expect(planBrief({ chain: ["a"] })).toEqual({ error: "chain[0] must be an object" });
+  });
+});
+
+describe("prepareArguments → validation → planBrief pipeline", () => {
+  it("a JSON-string tasks array survives prepareArguments and is accepted", () => {
+    const raw = { tasks: '[{"task":"read src"}]' };
+    const repaired = normalizeToolArgs(raw);
+    const planned = planBrief(repaired);
+    expect("plan" in planned).toBe(true);
+    const p = planned as { plan: { steps: Array<{ task: string }> } };
+    expect(p.plan.steps[0]?.task).toBe("read src");
+  });
+
+  it("bare task texts in a JSON string become accepted objects", () => {
+    const raw = { tasks: '["read src","check types"]' };
+    const repaired = normalizeToolArgs(raw);
+    const planned = planBrief(repaired);
+    expect("plan" in planned).toBe(true);
+    const p = planned as { plan: { steps: Array<{ task: string }> } };
+    expect(p.plan.steps.map((step) => step.task)).toEqual([
+      "read src",
+      "check types",
+    ]);
+  });
+
+  it("a non-JSON string is rejected by validation after prepareArguments", () => {
+    const raw = { tasks: "[{task: 'x'}]" };
+    const repaired = normalizeToolArgs(raw);
+    expect(planBrief(repaired)).toEqual({ error: '"tasks" must be an array' });
+  });
+
+  it("an already-valid object array passes through unchanged", () => {
+    const raw = { tasks: [{ task: "x" }] };
+    expect(normalizeToolArgs(raw)).toBe(raw);
+    expect(planBrief(raw)).toHaveProperty("plan");
   });
 });
 

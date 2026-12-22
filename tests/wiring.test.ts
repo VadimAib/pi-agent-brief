@@ -126,11 +126,11 @@ describe("before_agent_start catalog (Q75)", () => {
     });
 
     const catalog = systemPromptOptions.sections.agent_catalog;
-    expect(catalog).toContain("Agents (pass to agent({agent: ...})):");
+    expect(catalog).toContain('Agents (pass a name as agent: "..."):');
     expect(catalog).toContain("reviewer");
     expect(catalog).toContain("scout");
     expect(catalog).toContain("worker");
-    expect(catalog).toContain("agent({skills: [...]})");
+    expect(catalog).toContain('agent({task: "...", skills: ["..."]})');
   });
 
   it("does not inject the catalog into a child process", async () => {

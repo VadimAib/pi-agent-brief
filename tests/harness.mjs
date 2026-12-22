@@ -12,7 +12,7 @@ import { evaluatePermission } from "../src/permissions.ts";
 import { appendBudget, restoreBudget } from "../src/records.ts";
 import { runChild } from "../src/runner.ts";
 import { planSkills } from "../src/skills.ts";
-import { MAX_CONCURRENT, MAX_STEPS, executePlan, planBrief } from "../src/tool.ts";
+import { MAX_CONCURRENT, MAX_STEPS, executePlan, normalizeToolArgs, planBrief } from "../src/tool.ts";
 
 // ---------------------------------------------------------------- fake RpcClient
 
@@ -341,6 +341,56 @@ scenario("empty tasks[]", async () => {
   const planned = planBrief({ tasks: [] });
   assert("error" in planned, "planBrief accepted an empty tasks[]");
   equal(planned.error, '"tasks" must not be empty', "message");
+});
+
+scenario("JSON-string tasks[] survives prepareArguments and dispatches (Q109)", async () => {
+  // The real dispatch path: prepareArguments repairs the JSON string, planBrief validates,
+  // executePlan runs the children. A model that emits `tasks` as a JSON string should not
+  // see `tasks.0: expected object, got string`.
+  const { client, state } = fakeClient({ text: "digest" });
+  const raw = { tasks: '[{"task":"read src"}]' };
+  const repaired = normalizeToolArgs(raw);
+  const planned = planBrief(repaired);
+  assert("plan" in planned, `planBrief rejected repaired tasks: ${JSON.stringify(planned)}`);
+  equal(planned.plan.mode, "tasks", "mode");
+  equal(planned.plan.steps[0].task, "read src", "task");
+
+  const result = await executePlan(planned.plan, deps({ clients: [{ client, state }] }));
+  equal(result.outcomes.length, 1, "outcome count");
+  equal(result.outcomes[0].status, "ok", "status");
+  equal(state.prompts, ["read src"], "prompt");
+});
+
+scenario("bare task texts in a JSON string are repaired and dispatch (Q116)", async () => {
+  // A model that emits `["read src","check types"]` instead of `[{task:"read src"},...]`
+  // should still get two children, not a validation error.
+  const clients = [fakeClient({ text: "one" }), fakeClient({ text: "two" })];
+  const raw = { tasks: '["read src","check types"]' };
+  const repaired = normalizeToolArgs(raw);
+  const planned = planBrief(repaired);
+  assert("plan" in planned, `planBrief rejected repaired tasks: ${JSON.stringify(planned)}`);
+  equal(planned.plan.mode, "tasks", "mode");
+  equal(planned.plan.steps.length, 2, "step count");
+  equal(planned.plan.steps[0].task, "read src", "step 0 task");
+  equal(planned.plan.steps[1].task, "check types", "step 1 task");
+
+  const result = await executePlan(planned.plan, deps({ clients }));
+  equal(result.outcomes.length, 2, "outcome count");
+  equal(result.outcomes.map((o) => o.text), ["one", "two"], "order");
+  equal(clients[0].state.prompts, ["read src"], "prompt 0");
+  equal(clients[1].state.prompts, ["check types"], "prompt 1");
+});
+
+scenario("malformed JSON-string tasks[] is rejected by validation (Q116)", async () => {
+  // A string that does not parse to an array is left alone by normalizeToolArgs, so
+  // planBrief reports `tasks: expected array, got string` — a message that names the
+  // field and the expected type, not an index into the string.
+  const raw = { tasks: "[{task: 'x'}]" };
+  const repaired = normalizeToolArgs(raw);
+  equal(repaired, raw, "malformed string is not repaired");
+  const planned = planBrief(repaired);
+  assert("error" in planned, "planBrief accepted a malformed JSON-string tasks");
+  equal(planned.error, '"tasks" must be an array', "message");
 });
 
 scenario("concurrency ceiling", async () => {

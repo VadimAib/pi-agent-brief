@@ -10,8 +10,8 @@
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
 import { envelopeLine, formatResult, type BriefOutcome } from "../src/result.ts";
-import { isWriterAgent, isWriterStep, type AgentStep } from "../src/tool.ts";
-import { renderCallText, renderResultText } from "../src/ui.ts";
+import { isWriterAgent, isWriterStep, planBrief, type AgentStep } from "../src/tool.ts";
+import { CALL_SHAPES, renderCallText, renderResultText } from "../src/ui.ts";
 import type { BriefDetails } from "../src/result.ts";
 
 function outcome(extra: Partial<BriefOutcome> = {}): BriefOutcome {
@@ -99,4 +99,28 @@ describe("writer rule: the call line and the dispatcher agree", () => {
       });
     }
   }
+});
+
+describe("catalog: every call shape it shows is a call planBrief accepts (Q115)", () => {
+  /** `agent({task: "..."})` -> `{task: "x"}`, so the printed example can be validated. */
+  function shapeArgs(shape: string): unknown {
+    const body = shape.replace(/^agent\(/, "").replace(/\)$/, "");
+    const json = body.replace(/([{,]\s*)([A-Za-z_]\w*)\s*:/g, '$1"$2":').replace(/"\.\.\."/g, '"x"');
+    return JSON.parse(json);
+  }
+
+  it("accepts every shape the catalog prints", () => {
+    expect(CALL_SHAPES.length).toBeGreaterThan(0);
+    for (const shape of CALL_SHAPES) {
+      expect(planBrief(shapeArgs(shape)), shape).toHaveProperty("plan");
+    }
+  });
+
+  it("covers all three modes, in the order the tool documents them", () => {
+    const modes = CALL_SHAPES.map((shape) => {
+      const result = planBrief(shapeArgs(shape));
+      return "plan" in result ? result.plan.mode : "rejected";
+    });
+    expect(modes).toEqual(["single", "tasks", "chain"]);
+  });
 });

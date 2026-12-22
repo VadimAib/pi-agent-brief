@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, buildStepEntry, jobReportText, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
+import { agentsListing, buildCatalog, buildStepEntry, CALL_SHAPES, jobReportText, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
 import type { BriefDetails, BriefOutcome } from "../src/result.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
@@ -89,6 +89,16 @@ describe("renderCallText", () => {
     expect(renderCallText({ agent: 42, task: null })).toBe('agent worker ""');
     expect(renderCallText({})).toBe('agent worker ""');
   });
+
+  it("names a malformed tasks/chain instead of falling back to a plausible single call", () => {
+    // The observed failure: a model sends `tasks` as a JSON string, and the single-mode
+    // fallback rendered it as `agent worker ""` — a line that hides the defect (Q115).
+    expect(renderCallText({ agent: "worker", tasks: '[{"task":"x"}]' })).toBe(
+      "agent tasks <malformed: string>",
+    );
+    expect(renderCallText({ chain: { task: "x" } })).toBe("agent chain <malformed: object>");
+    expect(renderCallText({ tasks: null })).toBe("agent tasks <malformed: null>");
+  });
 });
 
 describe("renderResultText", () => {
@@ -145,10 +155,18 @@ describe("buildCatalog (Q75)", () => {
       { ...agent("reviewer"), tools: ["read", "glob"], skills: [] },
       { ...agent("worker"), skills: true },
     ]);
-    expect(catalog).toContain("Agents (pass to agent({agent: ...})):");
+    expect(catalog).toContain('Agents (pass a name as agent: "..."):');
     expect(catalog).toContain("reviewer  reviewer does things; tools: read, glob");
     expect(catalog).toContain("worker    worker does things; tools: all tools");
-    expect(catalog).toContain("agent({skills: [...]})");
+    expect(catalog).toContain('agent({task: "...", skills: ["..."]})');
+  });
+
+  it("opens with the call shape, and every shape it shows is a real call (Q115)", () => {
+    const catalog = buildCatalog([{ ...agent("worker") }]);
+    expect(catalog).toContain("Call shape (exactly one per call):");
+    for (const shape of CALL_SHAPES) expect(catalog).toContain(shape);
+    // The old header taught `agent({agent: ...})`, which `planBrief` rejects.
+    expect(catalog).not.toContain("agent({agent: ...})");
   });
 
   it("lists skills by name and short description, and forbids reading them here", () => {
@@ -159,7 +177,7 @@ describe("buildCatalog (Q75)", () => {
         { name: "review-docs", description: "Review documentation consistency.", filePath: "/s/review-docs/SKILL.md", baseDir: "/s/review-docs", sourceInfo: {} as never, disableModelInvocation: false },
       ],
     );
-    expect(catalog).toContain("Skills (pass the name to agent({skills: [...]}) to arm it for a child):");
+    expect(catalog).toContain('Skills (pass names as skills: ["..."] to arm it for a child):');
     expect(catalog).toContain("review-arch  Review a project's architecture and report findings");
     expect(catalog).toContain("review-docs  Review documentation consistency");
     expect(catalog).toContain("do not read its file in this session");

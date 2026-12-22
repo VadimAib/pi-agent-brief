@@ -48,8 +48,24 @@ function willSerialize(entry: unknown, isWriter: ((agent: string) => boolean) | 
   return isWriter === undefined ? true : isWriter(agent);
 }
 
+/** The JSON type of a value, for the malformed-argument line. */
+function jsonType(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
 /** The call line: what the model asked for, before anything ran. */
 export function renderCallText(args: CallArgs, isWriter?: (agent: string) => boolean): string {
+  // A `tasks`/`chain` that is not an array is a malformed call. The single-mode fallback
+  // below would render it as `agent worker ""` — a plausible line that hides the failure,
+  // which is how a model's JSON-string `tasks` reached the transcript unnoticed (Q115).
+  for (const field of ["tasks", "chain"] as const) {
+    const value = args[field];
+    if (value !== undefined && !Array.isArray(value)) {
+      return `agent ${field} <malformed: ${jsonType(value)}>`;
+    }
+  }
   if (Array.isArray(args.tasks)) {
     if (args.tasks.length === 0) return "agent tasks 0";
     const labels = args.tasks.map((entry, index) => {
@@ -257,6 +273,18 @@ function shortSkillDescription(description: string): string {
 }
 
 /**
+ * The call shapes the catalog shows the model. The catalog is the only place the model
+ * sees the shape of a call, so every entry must be a call `planBrief` accepts: an example
+ * that is rejected teaches a failure (Q115). `tests/consistency.test.ts` feeds each entry
+ * to `planBrief`.
+ */
+export const CALL_SHAPES: readonly string[] = [
+  'agent({task: "..."})',
+  'agent({tasks: [{task: "..."}]})',
+  'agent({chain: [{task: "..."}]})',
+];
+
+/**
  * The model-facing catalog of agents and skills (Q75). Injected as a system-prompt section
  * so the main-session model knows which subagents it can launch and which skills it can arm
  * for them, without reading a single skill file.
@@ -268,15 +296,19 @@ function shortSkillDescription(description: string): string {
  * catalog therefore lists name + short description (enough to choose) and states the rule
  * explicitly: arm by name, do not read the file here.
  *
+ * It opens with the call shape (Q115): the catalog is the only place the model sees one, and
+ * the shape it used to show — `agent({agent: ...})` — is a call `planBrief` rejects.
+ *
  * Pure: it formats values it is given.
  */
 export function buildCatalog(agents: readonly AgentConfig[], skills: readonly Skill[] = []): string {
   if (agents.length === 0 && skills.length === 0) return "";
   const lines: string[] = [];
+  lines.push(`Call shape (exactly one per call): ${CALL_SHAPES.join(" | ")}`);
 
   if (agents.length > 0) {
     const width = Math.max(...agents.map((agent) => agent.name.length));
-    lines.push("Agents (pass to agent({agent: ...})):");
+    lines.push('Agents (pass a name as agent: "..."):');
     for (const agent of agents) {
       const name = agent.name.padEnd(width);
       const description = agent.description.replace(/\.$/, "");
@@ -293,14 +325,14 @@ export function buildCatalog(agents: readonly AgentConfig[], skills: readonly Sk
   const manual = skills.filter((skill) => skill.disableModelInvocation);
   if (visible.length > 0) {
     const width = Math.max(...visible.map((skill) => skill.name.length));
-    lines.push("Skills (pass the name to agent({skills: [...]}) to arm it for a child):");
+    lines.push('Skills (pass names as skills: ["..."] to arm it for a child):');
     for (const skill of visible) {
       lines.push(`  ${skill.name.padEnd(width)}  ${shortSkillDescription(skill.description)}`);
     }
   }
 
   lines.push(
-    "Arm a skill by name with agent({skills: [...]}); do not read its file in this session — the child reads it. Reading it here only bloats the main context.",
+    'Arm a skill by name in the same call: agent({task: "...", skills: ["..."]}); do not read its file in this session — the child reads it. Reading it here only bloats the main context.',
   );
   if (manual.length > 0) {
     lines.push(
