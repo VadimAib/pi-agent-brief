@@ -2,6 +2,17 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.1.2] — 2026-12-23
+
+### Security
+- **Command injection closed for the `command` permission rule.** `commandRegExp` in `src/permissions.ts` is quote-aware: `git *` matches `git push`, `git push origin main` and `git commit -m "fix; typo"` (a semicolon inside double quotes is not a separator), but not `git push; rm -rf /`, `git push && rm -rf /` or `git push $(whoami)`. New assertions in `tests/permissions.test.ts` pin each case.
+
+### Done (release-ready state, no version bump)
+- **Q20=b** — the `agent` tool description lists available agents (first 10, then «и ещё N»); an unknown agent names the available set so the model recovers in one turn.
+- **Q38=b п.3** — `temperature`/`seed` from agent frontmatter are forced on the provider payload via `before_provider_request`, crossing to the child as `PI_AGENT_BRIEF_TEMPERATURE` / `PI_AGENT_BRIEF_SEED` env.
+- **Q38=b п.4** — writer serialization in `tasks[]`: module-level `writerLock` serializes `write`/`edit`/`bash` steps; read-only steps keep full concurrency (`writes: false` opts out).
+- **Q10=b** — `MAX_CONCURRENT = 4` constant plus the `--agent-max-concurrent` CLI flag, clamped to the 8-step ceiling.
+
 ## [1.1.1] — 2026-12-23
 
 ### Changed

@@ -35,6 +35,7 @@ argument; reverse calls are not allowed.
 | `src/result.ts` | truncation, envelope, `outputSchema`; pure formatting |
 | `src/ui.ts` | rendering only; never dispatches work |
 | `src/agents.ts`, `src/skills.ts` | resolution and validation; no side effects |
+| `src/confinement.ts` | integration with the pi-confinement Pi extension via `pi.events` channel `pi-confinement:state`; fail-closed on `"unavailable"`; no dispatch of its own |
 | `src/jobs.ts` | background job store: `BriefJob`, `jobs` Map, job lifecycle; extracted from `index.ts` (Q104) |
 | `src/live.ts` | live step widget: `ActiveStep`, `onStepStart/End`, `renderStepWidget`, progress ticker; extracted from `index.ts` (Q104) |
 | `src/wake.ts` | background-job wake-up: debounce, busy/dialog gates, quiet-after-abort (Q108) |

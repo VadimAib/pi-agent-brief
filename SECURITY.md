@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`pi-agent-brief` is `1.1.0`. Only the latest published version is supported.
+`pi-agent-brief` is `1.1.2`. Only the latest published version is supported.
 
 ## Reporting a vulnerability
 

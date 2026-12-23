@@ -37,6 +37,7 @@ the `/agent-cancel` command. Two flags control the session budget; a third sets 
 | `--agent-max-cost-usd` | Per-session USD ceiling, enforced only when the provider reports cost | none |
 | `--agent-max-concurrent` | Concurrent children in `tasks[]`, clamped to the 8-step ceiling | `4` |
 | `--agent-sync` | Run every `agent` call synchronously; the main session waits for the children | off |
+| `--agent-allow-kernel` | Allow children to run at the kernel confinement level (real process boundary, slower) | off |
 
 Example:
 
@@ -51,7 +52,7 @@ pi -ne -e ./index.ts --agent-max-tokens 200000 --agent-max-cost-usd 0.50
 `pi-agent-brief` optionally integrates with the separate Pi extension **`pi-confinement`** (`/confine`, `confinement_status` tool, `tool_call` guard, `pi-confinement` widget). The two cooperate through the host's shared event bus (`pi.events`, channel `pi-confinement:state`):
 
 - **Detection:** `pi-agent-brief` detects `pi-confinement` at load time via `getAllTools()` (the `confinement_status` tool) and subscribes to its confinement-state events.
-- **Level reporting:** every child run reports the same confinement level that the user sees in the `pi-confinement` status line. The level flows into `RunOutcome.confinementLevel` and into wake-up messages as `[confinement: <level>]`. On the `pi-confinement:state` event bus `level` is always one of `"none"`, `"policy"`, `"kernel"` — never `"unavailable"`. When the backend probe fails, `pi-confinement` sends `level: "none"` together with `probeError`; `pi-agent-brief` interprets any `probeError` as `"unavailable"` locally and fail-closes.
+- **Level reporting:** every child run reports the same confinement level that the user sees in the `pi-confinement` status line. The level flows into `RunOutcome.confinementLevel` and into wake-up messages as `[confinement: <level>]`. On the `pi-confinement:state` event bus `level` is always one of `"none"`, `"policy"`, `"kernel"` — never `"unavailable"`. When the backend probe fails, `pi-confinement` sends `level: "none"` together with `probeError`; `pi-agent-brief` interprets any `probeError` as `"unavailable"` locally and fail-closes. The `kernel` level (real process boundary, slower) additionally requires the `--agent-allow-kernel` flag, or a UI confirmation dialog in the main session; a headless child gets a refusal, not a dialog.
 - **Fail closed:** when `pi-confinement` reports `unavailable` (level `"none"` + `probeError` on the bus), `wrapWithSandboxArgv` throws and no child is spawned unsandboxed. A headless child has no one to ask, so degrading to passthrough would be a permission bypass.
 - **Optional, zero cost by default:** neither `pi-confinement` nor `pi-confinement-core` is a hard dependency. `pi-confinement-core` is an optional peer dependency (`^0.1.0`) loaded dynamically; at sandbox level `"none"` (no `.pi/sandbox.json`) it returns `undefined` and the extension runs exactly as before. The `pi-confinement` extension is never imported statically — when it is not installed, behaviour is unchanged.
 
@@ -519,4 +520,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-23, version 1.1.0.*
+*Last updated: 2026-12-23, version 1.1.2.*
