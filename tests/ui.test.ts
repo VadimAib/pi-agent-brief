@@ -30,7 +30,7 @@ function details(extra: Partial<BriefDetails> = {}): BriefDetails {
     cost: 0.0123,
     contextPercent: 8,
     sessionFile: "/s.jsonl",
-    sandboxLevel: null,
+    confinementLevel: null,
     sessionRemaining: 588000,
     truncated: false,
     ...extra,

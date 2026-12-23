@@ -6,6 +6,14 @@
  */
 import { Type } from "typebox";
 
+/** Schema fragment for a confinement level (Q-confinement). */
+const confinementSchema = Type.Optional(
+  Type.Union([Type.Literal("none"), Type.Literal("policy"), Type.Literal("kernel")], {
+    description:
+      "Confinement level for this child: none (no sandbox), policy (advisory in-process guard), or kernel (real process boundary, slower; requires --agent-allow-kernel). Overrides the call, the agent and the pi-confinement extension level. Absent inherits.",
+  }),
+);
+
 export const agentToolParameters = Type.Object({
   agent: Type.Optional(Type.String({ description: "Agent name. Defaults to worker." })),
   task: Type.Optional(Type.String({ description: "The task for one child." })),
@@ -59,6 +67,7 @@ export const agentToolParameters = Type.Object({
                 "Model for this step only, as provider/model-id. Overrides the call, the agent and the parent session.",
             }),
           ),
+          confinement: confinementSchema,
         },
         { required: ["task"] },
       ),
@@ -92,6 +101,7 @@ export const agentToolParameters = Type.Object({
       description: "Call-scoped context prepended to the child prompt: task scope, check command, known facts.",
     }),
   ),
+  confinement: confinementSchema,
 });
 
 export const agentResultParameters = Type.Object({

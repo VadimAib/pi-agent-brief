@@ -216,6 +216,30 @@ describe("parseAgentFile", () => {
     expect(result.agent.temperature).toBe(0);
     expect(result.agent.seed).toBe(7);
   });
+
+  it("parses the confinement field", () => {
+    const result = parseAgentFile(
+      "/x/a.md",
+      "---\ndescription: d\nconfinement: kernel\n---\nbody\n",
+      "global",
+    );
+    expect("agent" in result).toBe(true);
+    if (!("agent" in result)) return;
+    expect(result.agent.confinement).toBe("kernel");
+  });
+
+  it("rejects an invalid confinement value", () => {
+    const result = parseAgentFile(
+      "/x/a.md",
+      "---\ndescription: d\nconfinement: bad\n---\nbody\n",
+      "global",
+    );
+    expect("error" in result).toBe(true);
+    if ("error" in result) {
+      expect(result.error).toContain("confinement");
+      expect(result.error).toContain("none, policy, kernel");
+    }
+  });
 });
 
 describe("discoverAgents", () => {

@@ -312,6 +312,38 @@ describe("planBrief: options", () => {
       error: '"timeoutMs" must be a positive integer',
     });
   });
+
+  it("accepts call-level confinement as per-step default", () => {
+    const planned = planBrief({ task: "a", confinement: "policy" });
+    expect("plan" in planned).toBe(true);
+    if ("plan" in planned) {
+      expect(planned.plan.confinement).toBe("policy");
+    }
+  });
+
+  it("accepts step-level confinement overriding call-level", () => {
+    const planned = planBrief({ tasks: [{ task: "a", confinement: "kernel" }], confinement: "policy" });
+    expect("plan" in planned).toBe(true);
+    if ("plan" in planned) {
+      const step = planned.plan.steps[0];
+      if (step !== undefined) {
+        expect(planned.plan.confinement).toBe("policy");
+        expect(step.confinement).toBe("kernel");
+      }
+    }
+  });
+
+  it("rejects an invalid call-level confinement", () => {
+    expect(planBrief({ task: "a", confinement: "invalid" })).toEqual({
+      error: '"confinement" must be "none", "policy" or "kernel"',
+    });
+  });
+
+  it("rejects an invalid step-level confinement", () => {
+    expect(planBrief({ tasks: [{ task: "a", confinement: "bad" }] })).toEqual({
+      error: "tasks[0].confinement must be \"none\", \"policy\" or \"kernel\"",
+    });
+  });
 });
 
 describe("executePlan", () => {

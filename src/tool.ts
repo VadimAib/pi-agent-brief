@@ -14,6 +14,7 @@
  */
 
 import type { AgentConfig } from "./agents.ts";
+import type { ConfinementLevel } from "./confinement.ts";
 import {
   CHILD_FIXED_COST_TOKENS,
   DEFAULT_CALL_BUDGET,
@@ -43,12 +44,36 @@ export const MAX_STEPS = 8;
 /** CLI flag for the concurrency limit (Q10=b, Q21=d). */
 export const MAX_CONCURRENT_FLAG = "agent-max-concurrent";
 
-/**
- * CLI flag that makes `agent` run synchronously (Q105). Synchronous execution blocks the
+/** CLI flag that makes `agent` run synchronously (Q105). Synchronous execution blocks the
  * main session until every child finishes, so it is a human decision, not a model one:
  * the model-facing schema has no `background` field, and only this flag turns sync on.
  */
 export const SYNC_FLAG = "agent-sync";
+
+/**
+ * CLI flag that allows a child to run at the `kernel` confinement level.
+ *
+ * `kernel` is the real process boundary (Seatbelt / bubblewrap / Windows restricted token
+ * + WFP) and is the slowest level. A headless child has no one to ask, so without this
+ * flag a `kernel` request is refused with a message naming the flag. In the main session
+ * with a UI the model also gets a confirmation dialog (see `index.ts`).
+ */
+export const ALLOW_KERNEL_FLAG = "agent-allow-kernel";
+
+/** Re-export the confinement level type from confinement.ts so every module uses one type
+ *  (`none` | `policy` | `kernel` | `unavailable`). `"unavailable"` comes from pi-confinement's
+ *  probeError and is not a model-facing level — only the three concrete levels are accepted
+ *  in the schema and the frontmatter.
+ */
+export type { ConfinementLevel } from "./confinement.ts";
+
+/** Validate a confinement level string. Only the three concrete levels; `"unavailable"` is not a model-facing level. */
+export function parseConfinementLevel(value: unknown, where: string): { level: "none" | "policy" | "kernel" } | { error: string } {
+  if (value !== "none" && value !== "policy" && value !== "kernel") {
+    return { error: `${where} must be "none", "policy" or "kernel"` };
+  }
+  return { level: value };
+}
 
 /**
  * Mutex serializing writer steps in `tasks[]` mode. Two children holding `write`/`edit`/`bash`
@@ -81,6 +106,10 @@ export interface AgentStep {
   /** Model for this step only, as `provider/model-id`. Overrides the call, the agent
    *  and the parent session (Q95). Absent keeps the inheritance chain. */
   model?: string;
+  /** Confinement level for this step only (Q-confinement). Overrides the call, the agent
+   *  and the pi-confinement extension level. `kernel` requires the `--agent-allow-kernel`
+   *  flag (or a UI confirmation in the main session). Absent keeps the inheritance chain. */
+  confinement?: ConfinementLevel;
 }
 
 /** True when this step must wait for other writers: an explicit `writes` wins over the agent (Q62). */
@@ -104,6 +133,9 @@ export interface AgentPlan {
   /** Call-scoped context prepended to the child prompt (Q68): task scope, check command,
    *  known facts. Distinct from AGENTS.md, which Pi injects as repository context. */
   context?: string;
+  /** Confinement level for every step in this call (Q-confinement); a step's own
+   *  `confinement` wins. `kernel` requires `--agent-allow-kernel` or a UI confirmation. */
+  confinement?: ConfinementLevel;
 }
 
 function nonEmpty(value: unknown): string | undefined {
@@ -192,6 +224,13 @@ function parseStep(
     }
   }
 
+  let stepConfinement: ConfinementLevel | undefined;
+  if (entry.confinement !== undefined) {
+    const parsed = parseConfinementLevel(entry.confinement, `${where}.confinement`);
+    if ("error" in parsed) return { error: parsed.error };
+    stepConfinement = parsed.level;
+  }
+
   return {
     step: {
       agent,
@@ -202,6 +241,7 @@ function parseStep(
       ...(model === undefined ? {} : { model }),
       ...(stepMaxTokens === undefined ? {} : { maxTokens: stepMaxTokens }),
       ...(stepMaxCostUsd === undefined ? {} : { maxCostUsd: stepMaxCostUsd }),
+      ...(stepConfinement === undefined ? {} : { confinement: stepConfinement }),
     },
   };
 }
@@ -352,6 +392,14 @@ export function planBrief(
     plan.context = context;
   }
 
+  // A call-level confinement is the default for every step; a step's own `confinement` wins
+  // (Q-confinement, symmetric with `model` Q95 and `maxTokens` Q78).
+  if (args.confinement !== undefined) {
+    const parsed = parseConfinementLevel(args.confinement, '"confinement"');
+    if ("error" in parsed) return { error: parsed.error };
+    plan.confinement = parsed.level;
+  }
+
   return { plan };
 }
 
@@ -376,14 +424,38 @@ export interface DispatchDeps {
   noSkills?(agent: AgentConfig, callSkills: readonly string[] | undefined): boolean;
   /** A fresh client per step: every step is its own child process. `model` is the
    *  effective model for that step (step > call > agent > parent, Q95). `noSkills`
-   *  disables the child's skill loader. The sandbox wrap may change `cliPath`/`args`/`env`
-   *  and returns an isolation level that goes into the wake message. */
+   *  disables the child's skill loader. `confinement` is the effective confinement level
+   *  for that step (step > call > agent > pi-confinement extension, Q-confinement).
+   *  The sandbox wrap may change `cliPath`/`args`/`env` and returns an isolation level
+   *  that goes into the wake message. */
   createClient(
     agent: AgentConfig,
     model?: string,
     noSkills?: boolean,
-  ): Promise<{ client: ChildClient; sandboxLevel?: string }>;
+    confinement?: ConfinementLevel,
+  ): Promise<{ client: ChildClient; confinementLevel?: string }>;
   runChild(request: RunRequest): Promise<RunOutcome>;
+  /**
+   * The default confinement level from the pi-confinement Pi extension (Q-confinement).
+   * `undefined` when the extension is not loaded — the child runs at whatever level the
+   * caller asked for, or none. This is the last layer in the precedence chain:
+   * `step > call > agent > deps.confinementLevel`.
+   */
+  confinementLevel?: ConfinementLevel;
+  /**
+   * True when the human has allowed a `kernel`-level child this session (via the
+   * `--agent-allow-kernel` flag or a UI confirmation). When false and a step asks for
+   * `kernel`, the step is refused with a message naming the flag. In the main session
+   * with a UI, `index.ts` may also show a confirmation dialog before the run (Q105.
+   * Headless children never see the dialog — they get the refusal).
+   */
+  allowKernel?: boolean;
+  /**
+   * Confirm a `kernel`-level child with the human through the UI. Returns true when
+   * approved, false when refused. Undefined when there is no UI (headless child) —
+   * the caller then falls back to the `allowKernel` flag alone.
+   */
+  confirmKernel?: (step: AgentStep) => Promise<boolean>;
   /**
    * The caller's abort signal, forwarded to every child (Q76). With no wall-clock ceiling by
    * default, this is what stops a run: the parent's abort reaches the child, and a `chain`
@@ -425,7 +497,7 @@ function toOutcome(
     cost: run.cost,
     contextPercent: run.contextPercent,
     sessionFile: run.sessionFile,
-    sandboxLevel: run.sandboxLevel,
+    confinementLevel: run.confinementLevel,
     sessionRemaining,
     budgetSource,
     ...(run.budgetReason === undefined ? {} : { budgetReason: run.budgetReason }),
@@ -578,6 +650,48 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
     const effectiveMaxTokens = Math.min(callLimits.maxTokens, remaining);
     const effectiveCallLimits: BudgetScope = { ...callLimits, maxTokens: effectiveMaxTokens };
 
+    // Resolve the confinement level for this step (Q-confinement).
+    // Precedence: step > call > agent > pi-confinement extension (deps.confinementLevel).
+    // Symmetric with `model` (Q95) and `maxTokens` (Q78).
+    const effectiveConfinement =
+      step.confinement ?? plan.confinement ?? agent.confinement ?? deps.confinementLevel;
+
+    // `kernel` requires explicit human approval: the --agent-allow-kernel flag, or a UI
+    // confirmation in the main session. Without either, the step is refused with a message
+    // naming the flag. A headless child has no one to ask (Q105), so it gets the refusal.
+    if (effectiveConfinement === "kernel") {
+      if (deps.allowKernel === true) {
+        // The flag is set; kernel is approved.
+      } else if (deps.confirmKernel !== undefined) {
+        // Main session with a UI: ask the human.
+        const approved = await deps.confirmKernel(step);
+        if (!approved) {
+          return {
+            label: step.label,
+            status: "error",
+            tokens: 0,
+            maxTokens: 0,
+            cost: undefined,
+            contextPercent: undefined,
+            sessionFile: undefined,
+            text: `kernel confinement refused: the human declined the confirmation dialog (set --agent-allow-kernel to pre-approve)`,
+          };
+        }
+      } else {
+        // No flag and no UI: refuse.
+        return {
+          label: step.label,
+          status: "error",
+          tokens: 0,
+          maxTokens: 0,
+          cost: undefined,
+          contextPercent: undefined,
+          sessionFile: undefined,
+          text: `kernel confinement requires --agent-allow-kernel (kernel is the real process boundary and is slower than policy); set the flag to approve, or lower the level to policy`,
+        };
+      }
+    }
+
     const runChildStep = async (): Promise<RunOutcome> => {
       // The resume path belongs to one step: the one at `resumedStepIndex` (Q74). Steps
       // before it are skipped by the caller; steps after it start fresh.
@@ -591,7 +705,12 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       const callSkills =
         step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills);
       const noSkills = deps.noSkills?.(agent, callSkills) ?? false;
-      const { client, sandboxLevel } = await deps.createClient(agent, effectiveModel, noSkills);
+      const { client, confinementLevel } = await deps.createClient(
+        agent,
+        effectiveModel,
+        noSkills,
+        effectiveConfinement,
+      );
       // Live token count for this step, accumulated as each turn's usage arrives.
       let stepLiveTokens = 0;
       return await deps.runChild({
@@ -601,7 +720,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
         callLimits: effectiveCallLimits,
         sessionLimits: deps.sessionLimits,
         counter: childCounter,
-        ...(sandboxLevel === undefined ? {} : { sandboxLevel }),
+        ...(confinementLevel === undefined ? {} : { confinementLevel }),
         ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
         ...(deps.signal === undefined ? {} : { signal: deps.signal }),
         ...(resumePath === undefined ? {} : { resume: resumePath }),

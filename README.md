@@ -46,6 +46,27 @@ pi -ne -e ./index.ts --agent-max-tokens 200000 --agent-max-cost-usd 0.50
 
 ---
 
+## Sandbox (`pi-confinement`)
+
+`pi-agent-brief` optionally integrates with the separate Pi extension **`pi-confinement`** (`/confine`, `confinement_status` tool, `tool_call` guard, `pi-confinement` widget). The two cooperate through the host's shared event bus (`pi.events`, channel `pi-confinement:state`):
+
+- **Detection:** `pi-agent-brief` detects `pi-confinement` at load time via `getAllTools()` (the `confinement_status` tool) and subscribes to its confinement-state events.
+- **Level reporting:** every child run reports the same confinement level (`none` / `policy` / `kernel` / `unavailable`) that the user sees in the `pi-confinement` status line. The level flows into `RunOutcome.sandboxLevel` and into wake-up messages as `[sandbox: <level>]`.
+- **Fail closed:** when `pi-confinement` reports `unavailable`, `wrapWithSandboxArgv` throws and no child is spawned unsandboxed. A headless child has no one to ask, so degrading to passthrough would be a permission bypass.
+- **Optional, zero cost by default:** neither `pi-confinement` nor `pi-confinement-core` is a hard dependency. `pi-confinement-core` is an optional peer dependency (`^0.1.0`) loaded dynamically; at sandbox level `"none"` (no `.pi/sandbox.json`) it returns `undefined` and the extension runs exactly as before. The `pi-confinement` extension is never imported statically — when it is not installed, behaviour is unchanged.
+
+Install `pi-confinement` separately from npm:
+
+```bash
+npm install pi-confinement
+# or from GitHub:
+npm install VadimAib/pi-confinement
+```
+
+Then configure `.pi/sandbox.json` (project-local) or `~/.pi/agent/sandbox.json` (global) and use `/confine status`, `/confine probe`, `/confine allow`, `/confine deny`, `/confine on`, `/confine off`.
+
+---
+
 ## Using the `agent` tool
 
 Exactly one of `task`, `tasks` or `chain` is required:
@@ -498,4 +519,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-20, version 1.0.1.*
+*Last updated: 2026-12-23, version 1.1.0.*

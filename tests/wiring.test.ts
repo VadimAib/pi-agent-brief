@@ -305,3 +305,20 @@ describe("tool_call enforcement (Q17)", () => {
     expect(block.reason).toContain("permission rules are unusable");
   });
 });
+
+describe("kernel confinement approval (Q-confinement)", () => {
+  it("registers the agent tool and the ALLOW_KERNEL_FLAG", () => {
+    const { api } = makeApi();
+    agentExtension(api);
+
+    // The tool is registered immediately when agentExtension is called
+    const call = api.registerTool.mock.calls.find(([tool]: [{ name: string }]) => tool.name === "agent");
+    expect(call).toBeDefined();
+
+    // The ALLOW_KERNEL_FLAG should be registered
+    const flagCalls = api.registerFlag.mock.calls as Array<[string, { type: string }]>;
+    const allowKernelCall = flagCalls.find(([name]) => name === "agent-allow-kernel");
+    expect(allowKernelCall).toBeDefined();
+    expect(allowKernelCall?.[1].type).toBe("string");
+  });
+});

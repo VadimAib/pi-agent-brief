@@ -40,12 +40,13 @@ import { agentToolOutputSchema, type BriefOutcome } from "./result.ts";
 import { RULES_ENV, readRulesFile } from "./runner.ts";
 import { agentResultParameters, agentToolParameters } from "./schema.ts";
 import { createMentionCache, discoverSkills } from "./skills.ts";
-import { isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, SYNC_FLAG, normalizeToolArgs, type SessionCounter } from "./tool.ts";
+import { isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, SYNC_FLAG, ALLOW_KERNEL_FLAG, normalizeToolArgs, type ConfinementLevel, type SessionCounter } from "./tool.ts";
 import type { BriefDetails } from "./result.ts";
 import { agentsListing, agentListSuffix, buildCatalog, renderCall, renderResult, renderStepEntry, type StepEntry } from "./ui.ts";
 import { type BriefJob, getRunningJobs, restoreJobs } from "./jobs.ts";
 import { createWake } from "./wake.ts";
 import { setUIContext, deleteActiveJob, clearStepWidget, setSessionLimits } from "./live.ts";
+import { createConfinementIntegration } from "./confinement.ts";
 
 /** Read a numeric flag, ignoring anything that is not a positive number. */
 function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
@@ -92,6 +93,12 @@ export default function agentExtension(pi: ExtensionAPI): void {
   /** Open extension dialogs; a wake-up waits for them so no turn starts behind a screen. */
   let uiPrompts = 0;
   let promptOpenedWhileBusy = false;
+  /**
+   * True when the human has approved a `kernel`-level child this session (via the
+   * `--agent-allow-kernel` flag or a UI confirmation dialog). Set once and kept for the
+   * session so a second `kernel` request does not ask again (Q-confinement).
+   */
+  let kernelApproved = false;
 
   const sessionLimits = (): BudgetScope => {
     // No ceiling by default (Q84): a run is bounded by what the caller sets, by the model's
@@ -119,6 +126,11 @@ export default function agentExtension(pi: ExtensionAPI): void {
       "Run agent calls synchronously: the main session waits for every child. Off by default; the model cannot request it (Q105)",
     type: "string",
   });
+  pi.registerFlag(ALLOW_KERNEL_FLAG, {
+    description:
+      "Allow children to run at the kernel confinement level (Seatbelt / bubblewrap / Windows restricted token). Off by default; without it a kernel request is refused or asks for confirmation (Q-confinement)",
+    type: "string",
+  });
 
   /** Concurrency limit for `tasks[]`, from the flag, clamped to the step ceiling (Q10=b). */
   const concurrency = (): number => {
@@ -136,6 +148,16 @@ export default function agentExtension(pi: ExtensionAPI): void {
     quiet: () => quiet,
     uiPrompts: () => uiPrompts,
   });
+
+  /**
+   * Integration with the pi-confinement Pi extension. Detects whether pi-confinement
+   * is loaded (its `confinement_status` tool is registered) and subscribes to its
+   * confinement-state events on the host's shared event bus. The level is handed to
+   * every child run so the sandbox level in digests and wake messages matches what
+   * the user sees in the pi-confinement status line. Fail closed: `unavailable`
+   * refuses to spawn an unsandboxed child.
+   */
+  const confinement = createConfinementIntegration(pi);
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
     // The parent spawns a child with the rules env var set (Q43); only the parent delegates.
@@ -257,6 +279,16 @@ export default function agentExtension(pi: ExtensionAPI): void {
     enforceToolCall(sessionRules, rulesError, event, process.cwd()),
   );
 
+  // Release the pi-confinement event-bus subscription on teardown (quit, reload,
+  // session replacement). Best-effort: a failed dispose must not block shutdown.
+  pi.on("session_shutdown", async () => {
+    try {
+      confinement.dispose();
+    } catch {
+      // Teardown must complete regardless.
+    }
+  });
+
   pi.registerCommand("agents", {
     description: "List the agents available to the agent tool",
     handler: async (_args, ctx) => {
@@ -333,6 +365,26 @@ export default function agentExtension(pi: ExtensionAPI): void {
     ],
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      // The --agent-allow-kernel flag pre-approves a kernel-level child for the session.
+      // Without it, the main session with a UI shows a confirmation dialog (Q-confinement).
+      const allowKernel = pi.getFlag(ALLOW_KERNEL_FLAG) === "true";
+      const confirmKernel =
+        !allowKernel && ctx.hasUI
+          ? async (step: { label: string }): Promise<boolean> => {
+              // Show a dialog the first time a kernel child is requested; once approved,
+              // the result is cached for the session (kernelApproved).
+              if (kernelApproved) return true;
+              const choice = await ctx.ui.select(
+                `Allow kernel confinement for "${step.label}"?`,
+                ["Yes, approve kernel for this session", "No, use policy instead"],
+              );
+              if (choice === "Yes, approve kernel for this session") {
+                kernelApproved = true;
+                return true;
+              }
+              return false;
+            }
+          : undefined;
       return executeAgentTool(
         {
           pi,
@@ -345,6 +397,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
           budgetError,
           scheduleReport: wake.schedule,
           extensionEntry: EXTENSION_ENTRY,
+          confinement,
+          allowKernel,
+          confirmKernel,
         },
         params,
         signal,

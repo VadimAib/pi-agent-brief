@@ -227,8 +227,8 @@ export interface JobReport {
   durationMs?: number;
   error?: string;
   sessionFile?: string;
-  /** Isolation level from the sandbox wrap ("none" | "policy" | "srt (fs+net)"). */
-  sandboxLevel?: string;
+  /** Confinement level from the pi-confinement extension ("none" | "policy" | "kernel" | "unavailable"). */
+  confinementLevel?: string;
   /** The rendered digest blocks; absent for a job restored from the branch (Q72). */
   content?: string;
 }
@@ -237,14 +237,14 @@ export interface JobReport {
 export function jobReportText(job: JobReport): string {
   const name = job.label === undefined ? job.jobId : `${job.jobId} (${job.label})`;
   const took = job.durationMs === undefined ? "" : ` in ${formatDuration(job.durationMs)}`;
-  const sandbox =
-    job.sandboxLevel === undefined || job.sandboxLevel === "none"
+  const confinement =
+    job.confinementLevel === undefined || job.confinementLevel === "none"
       ? ""
-      : ` [sandbox: ${job.sandboxLevel}]`;
+      : ` [confinement: ${job.confinementLevel}]`;
   const head =
     job.status === "failed"
-      ? `agent: job ${name} failed${took}${sandbox}: ${job.error ?? "unknown error"}`
-      : `agent: job ${name} finished${took}${sandbox} (${job.status})`;
+      ? `agent: job ${name} failed${took}${confinement}: ${job.error ?? "unknown error"}`
+      : `agent: job ${name} finished${took}${confinement} (${job.status})`;
   const body =
     job.content ??
     (job.sessionFile === undefined

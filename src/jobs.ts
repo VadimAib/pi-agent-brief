@@ -25,8 +25,8 @@ export interface BriefJob {
   steps: BriefOutcome[];
   /** Present on a job restored from the branch: the digest is not retained (Q72). */
   sessionFile?: string;
-  /** Isolation level from the sandbox wrap; goes into the wake message. */
-  sandboxLevel?: string;
+  /** Confinement level from the pi-confinement extension; goes into the wake message. */
+  confinementLevel?: string;
   label?: string;
   tokens?: number;
   cost?: number;

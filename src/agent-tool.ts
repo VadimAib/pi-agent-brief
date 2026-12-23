@@ -37,8 +37,9 @@ import { appendBudget, appendChildUsage, appendJob, appendStepEntry } from "./re
 import { formatResult, type BriefDetails, type BriefOutcome, type BriefStructured } from "./result.ts";
 import { createClient, inheritedModel, runChild, splitModel } from "./runner.ts";
 import { discoverSkills, planSkills } from "./skills.ts";
-import { executePlan, planBrief, SYNC_FLAG, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
+import { executePlan, planBrief, SYNC_FLAG, type AgentStep, type DispatchDeps, type ExecutionResult, type SessionCounter } from "./tool.ts";
 import { buildStepEntry } from "./ui.ts";
+import { type ConfinementIntegration } from "./confinement.ts";
 
 type StructuredContent = NonNullable<AgentToolResult<BriefDetails>["structuredContent"]>;
 
@@ -55,6 +56,19 @@ export interface AgentToolRuntime {
   scheduleReport: () => void;
   /** This package's entry, so the child loads the same code. */
   extensionEntry: string;
+  /** Integration with the pi-confinement Pi extension (optional; undefined when not loaded). */
+  confinement: ConfinementIntegration | undefined;
+  /**
+   * True when the human has approved a `kernel`-level child this session (via the
+   * `--agent-allow-kernel` flag or a UI confirmation). Passed to `DispatchDeps.allowKernel`.
+   */
+  allowKernel: boolean;
+  /**
+   * Confirm a `kernel`-level child with the human through the UI. Returns true when
+   * approved. Undefined in a headless child (no UI) — the caller then falls back to the
+   * flag alone. Passed to `DispatchDeps.confirmKernel`.
+   */
+  confirmKernel?: (step: AgentStep) => Promise<boolean>;
 }
 
 export async function executeAgentTool(
@@ -141,7 +155,7 @@ export async function executeAgentTool(
         planSkills(skills.skills, agent.skills, callSkills, runtime.lastUserPrompt).pointers,
       noSkills: (agent, callSkills) =>
         planSkills(skills.skills, agent.skills, callSkills, runtime.lastUserPrompt).disabled,
-      createClient: (agent, model, noSkills) =>
+      createClient: (agent, model, noSkills, confinement) =>
         createClient(
           agent,
           runtime.ctx.cwd,
@@ -152,10 +166,25 @@ export async function executeAgentTool(
           runtime.extensionEntry,
           model,
           noSkills,
+          // The step's resolved confinement wins over the pi-confinement extension level;
+          // when both are undefined, wrapWithSandboxArgv degrades to passthrough.
+          confinement ?? runtime.confinement?.level,
         ),
       runChild,
       onStep,
       onUsage,
+      // The pi-confinement extension level is the default layer (Q-confinement): the last
+      // in the precedence chain `step > call > agent > pi-confinement extension`.
+      // `"unavailable"` (probeError) fails closed in wrapWithSandboxArgv.
+      ...(runtime.confinement?.level === undefined
+        ? {}
+        : { confinementLevel: runtime.confinement.level }),
+      // `kernel` approval: the --agent-allow-kernel flag pre-approves for the session;
+      // otherwise the main session with a UI shows a confirmation dialog.
+      allowKernel: runtime.allowKernel,
+      ...(runtime.confirmKernel === undefined
+        ? {}
+        : { confirmKernel: runtime.confirmKernel }),
       now: () => Date.now(),
     };
   }
@@ -264,7 +293,7 @@ export async function executeAgentTool(
             result: details,
             steps: jobSteps,
             content: blocks.join("\n\n"),
-            sandboxLevel: lastOutcome.sandboxLevel,
+            confinementLevel: lastOutcome.confinementLevel,
             startedAt,
             endedAt,
             durationMs: endedAt - startedAt,
@@ -279,7 +308,7 @@ export async function executeAgentTool(
           ...(lastOutcome.cost === undefined ? {} : { cost: lastOutcome.cost }),
           durationMs: endedAt - startedAt,
           ...(lastOutcome.sessionFile === undefined ? {} : { sessionFile: lastOutcome.sessionFile }),
-          ...(lastOutcome.sandboxLevel === undefined ? {} : { sandboxLevel: lastOutcome.sandboxLevel }),
+          ...(lastOutcome.confinementLevel === undefined ? {} : { confinementLevel: lastOutcome.confinementLevel }),
           at: endedAt,
         });
         // The digest reaches the session on its own; the model never has to poll (Q108).

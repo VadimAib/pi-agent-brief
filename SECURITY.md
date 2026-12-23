@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`pi-agent-brief` is `1.0.1`. Only the latest published version is supported.
+`pi-agent-brief` is `1.1.0`. Only the latest published version is supported.
 
 ## Reporting a vulnerability
 
@@ -38,8 +38,13 @@ What the extension does to constrain a child:
 
 What the extension does **not** do:
 
-- No kernel sandbox (Seatbelt on macOS, Bubblewrap on Linux). A child that is allowed to
-  run `bash` can run anything the user can.
+- No kernel sandbox by default (Seatbelt on macOS, Bubblewrap on Linux). A child that is
+  allowed to run `bash` can run anything the user can.
+- Optional sandbox via `pi-confinement` (separate Pi extension, `pi-confinement@0.1.0`).
+  When installed, `pi-agent-brief` subscribes to its `pi-confinement:state` event-bus
+  channel and reports the confinement level (`none`/`policy`/`kernel`/`unavailable`) in
+  digests and wake messages; `unavailable` fails closed — no child is spawned unsandboxed.
+  Without `pi-confinement`, behaviour is unchanged (zero cost).
 - No confinement of `pi.exec`, MCP servers, or third-party extension code inside the
   child.
 - No network isolation.

@@ -25,6 +25,7 @@ import { RpcClient, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig, ThinkingLevel } from "./agents.ts";
 import type { SandboxPolicy } from "pi-confinement-core";
+import type { ConfinementLevel } from "./confinement.ts";
 import { emptyBudget, recordUsage, addUsage, type BudgetScope, type BudgetState, type UsageTotals } from "./budget.ts";
 import { parsePermissionRules, type PermissionRule } from "./permissions.ts";
 import type { BriefStatus } from "./result.ts";
@@ -335,10 +336,14 @@ export function childEnv(parentEnv: Record<string, string>): Record<string, stri
  * `RpcClient` should use. At level `"none"` (the default, no `.pi/sandbox.json`) returns
  * `undefined` — no wrap, no runtime dependency on `pi-confinement-core`.
  *
+ * `confinementLevel`, when provided, is the level reported by the pi-confinement Pi
+ * extension. `"unavailable"` fails closed: the function throws instead of falling back
+ * to an unsandboxed spawn. Any other level is reported through to the caller and used
+ * as the `describe` field when pi-confinement-core cannot be probed directly.
+ *
  * The logical chain:
- *   1. `wrapWithSandboxArgv(command, args, cwd, env)` loads the policy and calls
- *      `wrapSpawn`, which is fail-closed: a failed probe throws, never falls back to
- *      running unsandboxed.
+ *   1. `wrapWithSandboxArgv(...)` loads the policy and calls `wrapSpawn`, which is
+ *      fail-closed: a failed probe throws, never falls back to running unsandboxed.
  *   2. `cliPath: argv[0]`, `args: argv.slice(1)`, `env` are passed to `RpcClient`.
  *   3. `describe` ("none" | "policy" | "srt (fs+net)") names the isolation level and goes
  *      into the wake message.
@@ -351,7 +356,14 @@ export async function wrapWithSandboxArgv(
   args: string[],
   cwd: string,
   env: Record<string, string>,
+  confinementLevel?: ConfinementLevel,
 ): Promise<{ argv: string[]; env: Record<string, string>; describe: string } | undefined> {
+  // Fail closed: pi-confinement says sandboxing is unavailable. Never fall back to
+  // an unsandboxed spawn — a headless child has no one to ask.
+  if (confinementLevel === "unavailable") {
+    throw new Error("confinement unavailable: pi-confinement refused sandboxing");
+  }
+
   let policy: SandboxPolicy;
   try {
     const mod = (await import("pi-confinement-core")) as unknown as {
@@ -412,7 +424,8 @@ export async function createClient(
   extensionPath?: string,
   modelOverride?: string,
   noSkills = false,
-): Promise<{ client: ChildClient; sandboxLevel?: string }> {
+  confinementLevel?: ConfinementLevel,
+): Promise<{ client: ChildClient; confinementLevel?: string }> {
   const handoff = writeRulesFile(agent.permissions ?? [], cwd);
   const cliPath = resolveHostCliPath();
   const model = resolveChildModel(agent, parent, modelOverride);
@@ -433,8 +446,9 @@ export async function createClient(
     extensionPath !== undefined && isCheckoutEntry(extensionPath, getAgentDir(), cwd),
     noSkills,
   );
-  const wrapped = cliPath === undefined ? undefined : await wrapWithSandboxArgv(cliPath, args, cwd, env);
-  const sandboxLevel = wrapped?.describe;
+  const wrapped =
+    cliPath === undefined ? undefined : await wrapWithSandboxArgv(cliPath, args, cwd, env, confinementLevel);
+  const wrappedLevel = wrapped?.describe;
   const finalCliPath = wrapped?.argv[0] ?? cliPath;
   const finalArgs = wrapped?.argv.slice(1) ?? args;
   const finalEnv = wrapped?.env ?? env;
@@ -460,7 +474,7 @@ export async function createClient(
 
   return {
     client: client as unknown as ChildClient,
-    ...(sandboxLevel === undefined ? {} : { sandboxLevel }),
+    ...(wrappedLevel === undefined ? {} : { confinementLevel: wrappedLevel }),
   };
 }
 
@@ -650,9 +664,9 @@ export interface RunRequest {
   /** Effective model for this child (step > call > agent > parent, Q95). Absent keeps
    *  the agent/parent inheritance resolved by `createClient`. */
   model?: string;
-  /** Isolation level from the sandbox wrap ("none" | "policy" | "srt (fs+net)"); goes
+  /** Confinement level from the pi-confinement extension ("none" | "policy" | "kernel" | "unavailable"); goes
    *  into the wake message and the step envelope. */
-  sandboxLevel?: string;
+  confinementLevel?: string;
   client: ChildClient;
   skillPointers?: readonly string[];
   /**
@@ -680,8 +694,8 @@ export interface RunOutcome {
   cost: number | undefined;
   contextPercent: number | undefined;
   sessionFile: string | undefined;
-  /** Isolation level from the sandbox wrap; goes into the wake message (Q-sandbox). */
-  sandboxLevel?: string;
+  /** Confinement level from the pi-confinement extension; goes into the wake message (Q-sandbox). */
+  confinementLevel?: string;
   stderr: string;
   /** Set when the budget, not the agent, ended the run. */
   budgetReason?: string;
@@ -861,7 +875,7 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     cost: call.cost,
     contextPercent: stats?.contextUsage?.percent ?? undefined,
     sessionFile: stats?.sessionFile,
-    sandboxLevel: request.sandboxLevel,
+    confinementLevel: request.confinementLevel,
     stderr,
   };
   if (budgetReason !== undefined) outcome.budgetReason = budgetReason;

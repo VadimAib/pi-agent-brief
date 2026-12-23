@@ -27,6 +27,8 @@ export type PromptMode = "replace" | "append";
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+export type ConfinementLevel = "none" | "policy" | "kernel";
+
 export type InheritField = true | string[] | false;
 
 export interface AgentConfig {
@@ -48,6 +50,10 @@ export interface AgentConfig {
   temperature?: number;
   seed?: number;
   systemPrompt: string;
+  /** Default confinement level for children of this agent (Q-confinement). Absent means
+   *  "inherit from the call / pi-confinement extension". `kernel` requires the
+   *  `--agent-allow-kernel` flag or a UI confirmation. */
+  confinement?: ConfinementLevel;
   source: "project" | "global" | "package";
   filePath: string;
 }
@@ -78,6 +84,7 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "max_cost_usd",
   "temperature",
   "seed",
+  "confinement",
 ]);
 
 /**
@@ -224,6 +231,12 @@ export function parseAgentFile(
     return { error: `"seed" must be a non-negative integer` };
   }
 
+  const CONFINEMENT_LEVELS: readonly ConfinementLevel[] = ["none", "policy", "kernel"];
+  const confinementRaw = str(frontmatter.confinement);
+  if (confinementRaw !== undefined && !CONFINEMENT_LEVELS.includes(confinementRaw as ConfinementLevel)) {
+    return { error: `"confinement" must be one of ${CONFINEMENT_LEVELS.join(", ")}` };
+  }
+
   const extensions = extensionsField(frontmatter.extensions);
   if (typeof extensions === "object") return { error: extensions.error };
 
@@ -262,6 +275,8 @@ export function parseAgentFile(
 
   const seed = int(frontmatter.seed, 0);
   if (seed !== undefined) agent.seed = seed;
+
+  if (confinementRaw !== undefined) agent.confinement = confinementRaw as ConfinementLevel;
 
   return { agent };
 }
