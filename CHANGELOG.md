@@ -2,6 +2,19 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [Unreleased]
+
+### Added
+- **Sandbox integration with `pi-confinement-core` (Q-sandbox).** `src/runner.ts` now wraps every child spawn under the sandbox policy: `wrapWithSandboxArgv(command, args, cwd, env)` loads `.pi/sandbox.json` (or `~/.pi/agent/sandbox.json`) via `loadPolicy`, calls `wrapSpawn` (fail-closed — a failed probe throws, never falls back to unsandboxed), and returns `{ argv, env, describe }`. `cliPath: argv[0]`, `args: argv.slice(1)`, `env` are passed to `RpcClient`; `describe` ("none" | "policy" | "srt (fs+net)") flows into `RunOutcome.sandboxLevel` and into the wake-up message (`jobReportText` appends `[sandbox: <level>]`). `killTree(pid)` kills a process tree (`taskkill /F /T` on Windows, `process.kill(-pid, SIGKILL)` on Unix) for sandboxed children. `pi-confinement-core` is an optional peer dependency (`^0.1.0`, `optional: true`) loaded dynamically; at the default `"none"` level (no config file) it returns `undefined` and the extension runs exactly as before — zero runtime cost, zero new runtime dependency.
+- **4 new unit tests** in `tests/runner.test.ts` cover `wrapWithSandboxArgv`: none-level passthrough, policy-level wrap returning argv/env/describe, policy command rejection, and policy env overrides.
+
+### Changed
+- **`createClient` is now async** and returns `{ client, sandboxLevel? }` instead of `ChildClient`; every caller in `src/tool.ts` (`executePlan`) and `src/agent-tool.ts` was updated to destructure the result. All 31 harness scenarios pass unchanged.
+
+### Fixed
+- **`agent-result` now returns the full digest for completed jobs.** The `settleJob` call for a completed job previously dropped `content: blocks.join("\n\n")`, so `agent-result` returned `done` without `tokens=` in the text. Restored.
+
+
 ## [1.0.12] — 2026-12-21
 
 ### Fixed

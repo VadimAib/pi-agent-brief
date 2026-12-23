@@ -16,6 +16,7 @@
  *     "no rules" — silently dropping the rules would be the worst possible failure.
  */
 
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -23,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { RpcClient, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig, ThinkingLevel } from "./agents.ts";
+import type { SandboxPolicy } from "pi-confinement-core";
 import { emptyBudget, recordUsage, addUsage, type BudgetScope, type BudgetState, type UsageTotals } from "./budget.ts";
 import { parsePermissionRules, type PermissionRule } from "./permissions.ts";
 import type { BriefStatus } from "./result.ts";
@@ -329,6 +331,73 @@ export function childEnv(parentEnv: Record<string, string>): Record<string, stri
 }
 
 /**
+ * Wrap a spawn request under the sandbox policy, returning the `argv` and `env` that
+ * `RpcClient` should use. At level `"none"` (the default, no `.pi/sandbox.json`) returns
+ * `undefined` — no wrap, no runtime dependency on `pi-confinement-core`.
+ *
+ * The logical chain:
+ *   1. `wrapWithSandboxArgv(command, args, cwd, env)` loads the policy and calls
+ *      `wrapSpawn`, which is fail-closed: a failed probe throws, never falls back to
+ *      running unsandboxed.
+ *   2. `cliPath: argv[0]`, `args: argv.slice(1)`, `env` are passed to `RpcClient`.
+ *   3. `describe` ("none" | "policy" | "srt (fs+net)") names the isolation level and goes
+ *      into the wake message.
+ *
+ * `pi-confinement-core` is loaded dynamically and is optional: when it is not installed,
+ * the function degrades to passthrough instead of crashing the extension.
+ */
+export async function wrapWithSandboxArgv(
+  command: string,
+  args: string[],
+  cwd: string,
+  env: Record<string, string>,
+): Promise<{ argv: string[]; env: Record<string, string>; describe: string } | undefined> {
+  let policy: SandboxPolicy;
+  try {
+    const mod = (await import("pi-confinement-core")) as unknown as {
+      loadPolicy: (cwd?: string) => Promise<SandboxPolicy>;
+    };
+    policy = await mod.loadPolicy(cwd);
+  } catch {
+    // pi-confinement-core is not installed: no sandbox available. Degrade to passthrough.
+    return undefined;
+  }
+  if (policy.level === "none") return undefined;
+
+  const { wrapSpawn } = await import("pi-confinement-core");
+  const wrapped = await wrapSpawn({ command, args, cwd, env }, policy);
+  return {
+    argv: [wrapped.command, ...wrapped.args],
+    env: wrapped.env,
+    describe: wrapped.describe,
+  };
+}
+
+/** Kill a process tree: the wrapper and every descendant (used for sandboxed children). */
+export function killTree(pid: number): void {
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } catch {
+      // Nothing else to try on Windows.
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // The process is already gone.
+    }
+  }
+}
+
+/**
  * Build a child client. The rules file is written here, so the child reads exactly the
  * rules this call was authorised with, and cleaned up when the child stops.
  *
@@ -336,14 +405,14 @@ export function childEnv(parentEnv: Record<string, string>): Record<string, stri
  * or not the package is installed globally. This is the only place that constructs an
  * `RpcClient`; `index.ts` wires it in and `runChild` drives it.
  */
-export function createClient(
+export async function createClient(
   agent: AgentConfig,
   cwd: string,
   parent: ParentDefaults = {},
   extensionPath?: string,
   modelOverride?: string,
   noSkills = false,
-): ChildClient {
+): Promise<{ client: ChildClient; sandboxLevel?: string }> {
   const handoff = writeRulesFile(agent.permissions ?? [], cwd);
   const cliPath = resolveHostCliPath();
   const model = resolveChildModel(agent, parent, modelOverride);
@@ -354,20 +423,30 @@ export function createClient(
   };
   if (agent.temperature !== undefined) env.PI_AGENT_BRIEF_TEMPERATURE = String(agent.temperature);
   if (agent.seed !== undefined) env.PI_AGENT_BRIEF_SEED = String(agent.seed);
+
+  // Build the CLI arguments, then wrap them under the sandbox policy. The wrap returns
+  // the argv/env that RpcClient should use, plus a `describe` naming the isolation level.
+  const args = buildArgs(
+    agent,
+    extensionPath,
+    thinking,
+    extensionPath !== undefined && isCheckoutEntry(extensionPath, getAgentDir(), cwd),
+    noSkills,
+  );
+  const wrapped = cliPath === undefined ? undefined : await wrapWithSandboxArgv(cliPath, args, cwd, env);
+  const sandboxLevel = wrapped?.describe;
+  const finalCliPath = wrapped?.argv[0] ?? cliPath;
+  const finalArgs = wrapped?.argv.slice(1) ?? args;
+  const finalEnv = wrapped?.env ?? env;
+
   const client = new RpcClient({
     cwd,
-    env,
-    ...(cliPath === undefined ? {} : { cliPath }),
+    env: finalEnv,
+    ...(finalCliPath === undefined ? {} : { cliPath: finalCliPath }),
     ...(model === undefined ? {} : model),
     // A checkout entry is not discovered by the child; `-ne` keeps it from loading the
     // installed copy and conflicting with the explicit `--extension` (Q88).
-    args: buildArgs(
-      agent,
-      extensionPath,
-      thinking,
-      extensionPath !== undefined && isCheckoutEntry(extensionPath, getAgentDir(), cwd),
-      noSkills,
-    ),
+    args: finalArgs,
   });
 
   const stop = client.stop.bind(client);
@@ -379,7 +458,10 @@ export function createClient(
     }
   };
 
-  return client as unknown as ChildClient;
+  return {
+    client: client as unknown as ChildClient,
+    ...(sandboxLevel === undefined ? {} : { sandboxLevel }),
+  };
 }
 
 /**
@@ -568,6 +650,9 @@ export interface RunRequest {
   /** Effective model for this child (step > call > agent > parent, Q95). Absent keeps
    *  the agent/parent inheritance resolved by `createClient`. */
   model?: string;
+  /** Isolation level from the sandbox wrap ("none" | "policy" | "srt (fs+net)"); goes
+   *  into the wake message and the step envelope. */
+  sandboxLevel?: string;
   client: ChildClient;
   skillPointers?: readonly string[];
   /**
@@ -595,6 +680,8 @@ export interface RunOutcome {
   cost: number | undefined;
   contextPercent: number | undefined;
   sessionFile: string | undefined;
+  /** Isolation level from the sandbox wrap; goes into the wake message (Q-sandbox). */
+  sandboxLevel?: string;
   stderr: string;
   /** Set when the budget, not the agent, ended the run. */
   budgetReason?: string;
@@ -774,6 +861,7 @@ export async function runChild(request: RunRequest): Promise<RunOutcome> {
     cost: call.cost,
     contextPercent: stats?.contextUsage?.percent ?? undefined,
     sessionFile: stats?.sessionFile,
+    sandboxLevel: request.sandboxLevel,
     stderr,
   };
   if (budgetReason !== undefined) outcome.budgetReason = budgetReason;

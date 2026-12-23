@@ -23,7 +23,7 @@ import {
   type ExtensionContext,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
-import { discoverAgents, type AgentConfig } from "./agents.ts";
+import { discoverAgents, loadShippedAgents, type AgentConfig } from "./agents.ts";
 import { executeAgentTool } from "./agent-tool.ts";
 import { executeAgentResultTool } from "./agent-result-tool.ts";
 import {
@@ -42,7 +42,7 @@ import { agentResultParameters, agentToolParameters } from "./schema.ts";
 import { createMentionCache, discoverSkills } from "./skills.ts";
 import { isWriterAgent, MAX_CONCURRENT, MAX_CONCURRENT_FLAG, MAX_STEPS, SYNC_FLAG, normalizeToolArgs, type SessionCounter } from "./tool.ts";
 import type { BriefDetails } from "./result.ts";
-import { agentsListing, buildCatalog, renderCall, renderResult, renderStepEntry, type StepEntry } from "./ui.ts";
+import { agentsListing, agentListSuffix, buildCatalog, renderCall, renderResult, renderStepEntry, type StepEntry } from "./ui.ts";
 import { type BriefJob, getRunningJobs, restoreJobs } from "./jobs.ts";
 import { createWake } from "./wake.ts";
 import { setUIContext, deleteActiveJob, clearStepWidget, setSessionLimits } from "./live.ts";
@@ -60,6 +60,10 @@ const EXTENSION_ENTRY = fileURLToPath(new URL("../index.ts", import.meta.url));
 export default function agentExtension(pi: ExtensionAPI): void {
   const mentionCache = createMentionCache();
   let agents: AgentConfig[] = [];
+  // The agents shipped with this package are known at load time; user-added agents
+  // (project/global) appear at session_start and are listed by /agents and the catalog.
+  const shippedAgents = loadShippedAgents();
+  const agentDescriptionSuffix = agentListSuffix(shippedAgents);
   /** Skills discovered at `session_start`, so the catalog lists them without per-turn I/O. */
   let sessionSkills: Skill[] = [];
   /**
@@ -311,7 +315,7 @@ export default function agentExtension(pi: ExtensionAPI): void {
     description:
       "Delegate a task to an isolated subagent session and get a bounded digest back. Every run reports exact token, cost and elapsed-time figures; a ceiling is opt-in. " +
       "Background mode is the default: the call returns a jobId immediately and you are woken with the digest when the job finishes — do not poll agent-result. After starting a job, end your turn and wait; do not narrate progress. " +
-      "The agents you can pass are listed in the agent catalog in the parent session's system prompt; /agents shows them in the UI.",
+      agentDescriptionSuffix,
     parameters: agentToolParameters,
     // Runs before schema validation, so a model that emits `tasks` as a JSON string is
     // repaired instead of rejected with `tasks.0: expected object, got string`. The cast is

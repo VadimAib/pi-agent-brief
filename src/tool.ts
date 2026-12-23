@@ -376,8 +376,13 @@ export interface DispatchDeps {
   noSkills?(agent: AgentConfig, callSkills: readonly string[] | undefined): boolean;
   /** A fresh client per step: every step is its own child process. `model` is the
    *  effective model for that step (step > call > agent > parent, Q95). `noSkills`
-   *  disables the child's skill loader. */
-  createClient(agent: AgentConfig, model?: string, noSkills?: boolean): ChildClient;
+   *  disables the child's skill loader. The sandbox wrap may change `cliPath`/`args`/`env`
+   *  and returns an isolation level that goes into the wake message. */
+  createClient(
+    agent: AgentConfig,
+    model?: string,
+    noSkills?: boolean,
+  ): Promise<{ client: ChildClient; sandboxLevel?: string }>;
   runChild(request: RunRequest): Promise<RunOutcome>;
   /**
    * The caller's abort signal, forwarded to every child (Q76). With no wall-clock ceiling by
@@ -420,6 +425,7 @@ function toOutcome(
     cost: run.cost,
     contextPercent: run.contextPercent,
     sessionFile: run.sessionFile,
+    sandboxLevel: run.sandboxLevel,
     sessionRemaining,
     budgetSource,
     ...(run.budgetReason === undefined ? {} : { budgetReason: run.budgetReason }),
@@ -585,7 +591,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
       const callSkills =
         step.skills === undefined ? plan.skills : unionStringArrays(plan.skills, step.skills);
       const noSkills = deps.noSkills?.(agent, callSkills) ?? false;
-      const client = deps.createClient(agent, effectiveModel, noSkills);
+      const { client, sandboxLevel } = await deps.createClient(agent, effectiveModel, noSkills);
       // Live token count for this step, accumulated as each turn's usage arrives.
       let stepLiveTokens = 0;
       return await deps.runChild({
@@ -595,6 +601,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
         callLimits: effectiveCallLimits,
         sessionLimits: deps.sessionLimits,
         counter: childCounter,
+        ...(sandboxLevel === undefined ? {} : { sandboxLevel }),
         ...(plan.timeoutMs === undefined ? {} : { timeoutMs: plan.timeoutMs }),
         ...(deps.signal === undefined ? {} : { signal: deps.signal }),
         ...(resumePath === undefined ? {} : { resume: resumePath }),

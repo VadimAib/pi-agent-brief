@@ -4,7 +4,7 @@
  * `message_end`, and the budget has to fire *during* the run.
  */
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +31,7 @@ import {
   runChild,
   splitModel,
   writeRulesFile,
+  wrapWithSandboxArgv,
   childEnv,
   type ChildClient,
   type ChildStats,
@@ -819,5 +820,59 @@ describe("isCheckoutEntry (Q88)", () => {
     expect(isCheckoutEntry("/work/pi-agent-brief/index.ts", "/home/u/.pi/agent", "/work/pi-agent-brief")).toBe(
       true,
     );
+  });
+});
+
+describe("wrapWithSandboxArgv (pi-confinement-core integration)", () => {
+  it("returns undefined at the default none level when nothing is configured", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-sandbox-"));
+    scratch.push(dir);
+    // No .pi/sandbox.json → DEFAULT_POLICY level "none", no wrap needed.
+    const result = await wrapWithSandboxArgv("node", ["cli.js"], dir, { FOO: "bar" });
+    expect(result).toBeUndefined();
+  });
+
+  it("wraps at policy level and returns argv, env and describe", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-sandbox-"));
+    scratch.push(dir);
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    writeFileSync(join(dir, ".pi", "sandbox.json"), JSON.stringify({ level: "policy" }), "utf-8");
+    const result = await wrapWithSandboxArgv("node", ["cli.js"], dir, { FOO: "bar" });
+    expect(result).toBeDefined();
+    expect(result!.describe).toBe("policy");
+    // argv[0] is the command, argv.slice(1) are the args — passed straight to RpcClient.
+    expect(result!.argv[0]).toBe("node");
+    expect(result!.argv.slice(1)).toEqual(["cli.js"]);
+    // Env is passed through (scrubbed of denyEnv, with policy overrides applied on top).
+    expect(result!.env.FOO).toBe("bar");
+  });
+
+  it("rejects a command not allowed by the policy", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-sandbox-"));
+    scratch.push(dir);
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    writeFileSync(
+      join(dir, ".pi", "sandbox.json"),
+      JSON.stringify({ level: "policy", allowedCommands: ["read *"] }),
+      "utf-8",
+    );
+    await expect(wrapWithSandboxArgv("node", ["cli.js"], dir, {})).rejects.toThrow(
+      /command not allowed by policy/,
+    );
+  });
+
+  it("passes env overrides from the policy on top of the inherited env", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-brief-sandbox-"));
+    scratch.push(dir);
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    writeFileSync(
+      join(dir, ".pi", "sandbox.json"),
+      JSON.stringify({ level: "policy", env: { POLICY_VAR: "policy-value" } }),
+      "utf-8",
+    );
+    const result = await wrapWithSandboxArgv("node", ["cli.js"], dir, { FOO: "bar" });
+    expect(result!.describe).toBe("policy");
+    expect(result!.env.FOO).toBe("bar");
+    expect(result!.env.POLICY_VAR).toBe("policy-value");
   });
 });

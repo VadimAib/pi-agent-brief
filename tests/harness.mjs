@@ -155,7 +155,7 @@ function deps({ agents = [agent("worker")], clients = [], sessionLimits = { maxT
       if (clientModels) clientModels.push(model);
       const next = clients[index] ?? fakeClient();
       index += 1;
-      return next.client;
+      return { client: next.client };
     }),
     runChild: runChildOverride ?? runChild,
     now: () => 0,
@@ -328,7 +328,7 @@ scenario("skills: false disables the loader", async () => {
       entry.skills === false && (callSkills === undefined || callSkills.length === 0),
     createClient: (_agent, _model, noSkills) => {
       seen.push(noSkills);
-      return fakeClient().client;
+      return { client: fakeClient().client };
     },
   });
   const planned = planBrief({ task: "t" });

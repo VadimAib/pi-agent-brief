@@ -227,6 +227,8 @@ export interface JobReport {
   durationMs?: number;
   error?: string;
   sessionFile?: string;
+  /** Isolation level from the sandbox wrap ("none" | "policy" | "srt (fs+net)"). */
+  sandboxLevel?: string;
   /** The rendered digest blocks; absent for a job restored from the branch (Q72). */
   content?: string;
 }
@@ -235,10 +237,14 @@ export interface JobReport {
 export function jobReportText(job: JobReport): string {
   const name = job.label === undefined ? job.jobId : `${job.jobId} (${job.label})`;
   const took = job.durationMs === undefined ? "" : ` in ${formatDuration(job.durationMs)}`;
+  const sandbox =
+    job.sandboxLevel === undefined || job.sandboxLevel === "none"
+      ? ""
+      : ` [sandbox: ${job.sandboxLevel}]`;
   const head =
     job.status === "failed"
-      ? `agent: job ${name} failed${took}: ${job.error ?? "unknown error"}`
-      : `agent: job ${name} finished${took} (${job.status})`;
+      ? `agent: job ${name} failed${took}${sandbox}: ${job.error ?? "unknown error"}`
+      : `agent: job ${name} finished${took}${sandbox} (${job.status})`;
   const body =
     job.content ??
     (job.sessionFile === undefined
@@ -261,6 +267,18 @@ export function agentsListing(agents: readonly AgentConfig[]): string {
       return `${marker} ${name}  ${agent.description}`;
     })
     .join("\n");
+}
+
+/** The agent-list fragment appended to the `agent` tool description: first 10 names,
+ * then «и ещё N» when there are more than 10. Pure: no host import, no I/O.
+ */
+export function agentListSuffix(agents: readonly AgentConfig[]): string {
+  if (agents.length === 0) return " No agents are registered yet.";
+  const shown = agents.slice(0, 10);
+  const more = agents.length - shown.length;
+  const names = shown.map((agent) => `"${agent.name}"`).join(", ");
+  const tail = more > 0 ? `, and ${more} more` : "";
+  return ` Available agents: ${names}${tail}. Use /agents for the full list.`;
 }
 
 /**

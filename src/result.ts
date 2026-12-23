@@ -37,6 +37,8 @@ export interface BriefOutcome {
   /** 0-100, or `undefined` when the host reported no context usage. */
   contextPercent: number | undefined;
   sessionFile: string | undefined;
+  /** Isolation level from the sandbox wrap; goes into the wake message. */
+  sandboxLevel?: string;
   /** Session tokens left after this run, or `undefined` when the ceiling is unknown. */
   sessionRemaining?: number;
   /** Set when the budget, not the agent, ended the run (Q80). */
@@ -62,6 +64,8 @@ export interface BriefStructured {
   cost: number | null;
   contextPercent: number | null;
   sessionFile: string | null;
+  /** Isolation level from the sandbox wrap; goes into the wake message. */
+  sandboxLevel: string | null;
   /** Session tokens left after this run; `null` when the ceiling is unknown (Q71). */
   sessionRemaining: number | null;
   truncated: boolean;
@@ -100,6 +104,7 @@ const stepFields = {
   cost: Type.Union([Type.Number(), Type.Null()]),
   contextPercent: Type.Union([Type.Number(), Type.Null()]),
   sessionFile: Type.Union([Type.String(), Type.Null()]),
+  sandboxLevel: Type.Union([Type.String(), Type.Null()]),
   sessionRemaining: Type.Union([Type.Number(), Type.Null()]),
   truncated: Type.Boolean(),
   over: Type.Optional(Type.Number()),
@@ -240,6 +245,7 @@ export function formatResult(outcome: BriefOutcome, options: FormatOptions = {})
         ? outcome.contextPercent
         : null,
       sessionFile: outcome.sessionFile ?? null,
+      sandboxLevel: outcome.sandboxLevel ?? null,
       sessionRemaining: outcome.sessionRemaining ?? null,
       truncated: body.truncated,
       over:

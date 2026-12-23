@@ -96,19 +96,18 @@ describe("resources_discover (Q51)", () => {
 });
 
 describe("agent tool description", () => {
-  it("does not hardcode the shipped agent names, which the catalog already lists", () => {
+  it("lists the shipped agents in the tool description", () => {
     const { api } = makeApi();
     agentExtension(api);
 
     const call = api.registerTool.mock.calls.find(([tool]: [{ name: string }]) => tool.name === "agent");
     expect(call).toBeDefined();
     const description: string = call![0].description;
-    // The catalog is injected on every request and names the real set, including a user's
-    // own agents. A static list here would go stale the moment one is added or shadowed.
+    expect(description).toContain("Available agents:");
     for (const name of ["scout", "worker", "reviewer"]) {
-      expect(description).not.toContain(`${name} (`);
+      expect(description).toContain(`"${name}"`);
     }
-    expect(description).toContain("agent catalog");
+    expect(description).toContain("/agents");
   });
 });
 

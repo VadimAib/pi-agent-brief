@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentConfig } from "../src/agents.ts";
-import { agentsListing, buildCatalog, buildStepEntry, CALL_SHAPES, jobReportText, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
+import { agentListSuffix, agentsListing, buildCatalog, buildStepEntry, CALL_SHAPES, jobReportText, renderCallText, renderResultText, renderStepEntryText, stepPreview, type StepEntry } from "../src/ui.ts";
 import type { BriefDetails, BriefOutcome } from "../src/result.ts";
 
 function agent(name: string, source: "project" | "global" = "project"): AgentConfig {
@@ -30,6 +30,7 @@ function details(extra: Partial<BriefDetails> = {}): BriefDetails {
     cost: 0.0123,
     contextPercent: 8,
     sessionFile: "/s.jsonl",
+    sandboxLevel: null,
     sessionRemaining: 588000,
     truncated: false,
     ...extra,
@@ -142,6 +143,35 @@ describe("agentsListing", () => {
 
   it("says how to add one when the list is empty", () => {
     expect(agentsListing([])).toContain(".pi/agents/<name>.md");
+  });
+});
+
+describe("agentListSuffix", () => {
+  it("says no agents when the list is empty", () => {
+    expect(agentListSuffix([])).toBe(" No agents are registered yet.");
+  });
+
+  it("lists all agents when there are ten or fewer", () => {
+    const agents = [
+      agent("scout"),
+      agent("worker", "global"),
+      agent("reviewer"),
+    ];
+    expect(agentListSuffix(agents)).toBe(
+      ' Available agents: "scout", "worker", "reviewer". Use /agents for the full list.',
+    );
+  });
+
+  it("caps at ten names and reports the rest", () => {
+    const agents = Array.from({ length: 12 }, (_, i) => agent(`agent${i}`));
+    expect(agentListSuffix(agents)).toContain(' Available agents: "agent0", "agent1", "agent2", "agent3", "agent4", "agent5", "agent6", "agent7", "agent8", "agent9", and 2 more');
+    expect(agentListSuffix(agents)).toContain("Use /agents for the full list.");
+  });
+
+  it("omits the 'and N more' tail when exactly ten", () => {
+    const agents = Array.from({ length: 10 }, (_, i) => agent(`agent${i}`));
+    expect(agentListSuffix(agents)).not.toContain("and");
+    expect(agentListSuffix(agents)).toContain('"agent9"');
   });
 });
 

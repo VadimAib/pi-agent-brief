@@ -548,8 +548,11 @@ describe("F4 / F6 / F9 — features the source does not contain", () => {
     expect(src).not.toMatch(/fleet/i);
   });
 
-  it("F4: no sandbox is implemented", () => {
-    expect(srcFiles().some((text) => /sandbox/i.test(text))).toBe(false);
+  it("F4: sandbox is integrated via pi-confinement-core (reversed from original)", () => {
+    const src = srcFiles().join("\n");
+    expect(src).toContain("wrapSpawn");
+    expect(src).toContain("pi-confinement-core");
+    expect(src).toContain("killTree");
   });
 });
 
@@ -763,6 +766,19 @@ describe("F11 / F12 / F13 / F19 / F20 / F23 — features the source does not con
   });
 
   it("F23: no distributed execution is implemented", () => {
-    expect(srcFiles().some((text) => /\b(cluster|worker_threads|net|child_process)\b/i.test(text))).toBe(false);
+    // `cluster`, `worker_threads` are distributed-execution primitives and must not appear.
+    // `net` as a module import (require("net") / import from "net") must not appear;
+    // the string "fs+net" in a sandbox level name is not the `net` module.
+    // `child_process` is used only by `killTree` (process tree termination for sandboxed
+    // children), which is not distributed execution.
+    expect(
+      srcFiles().some(
+        (text) => /\b(cluster|worker_threads)\b/i.test(text) || /from ["']net["']|require\(["']net["']\)/i.test(text),
+      ),
+    ).toBe(false);
+    const childProcessUses = srcFiles().filter((text) => /\bchild_process\b/i.test(text));
+    for (const text of childProcessUses) {
+      expect(text).toContain("killTree");
+    }
   });
 });

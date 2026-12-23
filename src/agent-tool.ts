@@ -79,6 +79,19 @@ export async function executeAgentTool(
     };
   }
   const plan = planned.plan;
+  // Reject unknown agents before any dispatch, naming the available set so the model
+  // can recover without another turn (Q20=b).
+  const unknownAgents = [...new Set(plan.steps.map((step) => step.agent))].filter(
+    (name) => !runtime.agents.some((agent) => agent.name === name),
+  );
+  if (unknownAgents.length > 0) {
+    const available = runtime.agents.map((agent) => `"${agent.name}"`).join(", ");
+    return {
+      content: [{ type: "text", text: `agent: unknown agent ${unknownAgents.map((name) => `"${name}"`).join(", ")}; available agents: ${available}` }],
+      details: {},
+      isError: true,
+    };
+  }
   const skills = discoverSkills(runtime.ctx.cwd, getAgentDir());
   // The widget is drawn into the current session's UI (Q87).
   setUIContext(runtime.ctx);
@@ -245,7 +258,18 @@ export async function executeAgentTool(
           plan.mode === "single" ? lastStructured : { ...lastStructured, steps: structured };
         const details: BriefDetails = { ...finalStructured, text: lastOutcome.text };
         const endedAt = Date.now();
-        if (!settleJob(jobId, { status: "completed", result: details, steps: jobSteps, content: blocks.join("\n\n"), startedAt, endedAt, durationMs: endedAt - startedAt })) return;
+        if (
+          !settleJob(jobId, {
+            status: "completed",
+            result: details,
+            steps: jobSteps,
+            content: blocks.join("\n\n"),
+            sandboxLevel: lastOutcome.sandboxLevel,
+            startedAt,
+            endedAt,
+            durationMs: endedAt - startedAt,
+          })
+        ) return;
         deleteActiveJob(jobId);
         appendJob(runtime.pi, {
           jobId,
@@ -255,6 +279,7 @@ export async function executeAgentTool(
           ...(lastOutcome.cost === undefined ? {} : { cost: lastOutcome.cost }),
           durationMs: endedAt - startedAt,
           ...(lastOutcome.sessionFile === undefined ? {} : { sessionFile: lastOutcome.sessionFile }),
+          ...(lastOutcome.sandboxLevel === undefined ? {} : { sandboxLevel: lastOutcome.sandboxLevel }),
           at: endedAt,
         });
         // The digest reaches the session on its own; the model never has to poll (Q108).

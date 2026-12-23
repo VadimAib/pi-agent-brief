@@ -266,6 +266,12 @@ export function parseAgentFile(
   return { agent };
 }
 
+/** The agents shipped with this package (lowest discovery precedence), for the tool description. */
+export function loadShippedAgents(): AgentConfig[] {
+  const diagnostics: AgentDiagnostic[] = [];
+  return loadFromDir(PACKAGE_AGENTS_DIR, "package", diagnostics);
+}
+
 /** Read every `.md` in one directory, sorted by file name. Missing directory is not an error. */
 function loadFromDir(
   dir: string,
