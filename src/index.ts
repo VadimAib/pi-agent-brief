@@ -16,6 +16,8 @@
  * a child that silently ran with no rules would be a permission bypass.
  */
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   getAgentDir,
@@ -53,6 +55,20 @@ function numericFlag(pi: ExtensionAPI, name: string): number | undefined {
   const raw = pi.getFlag(name);
   const value = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : undefined;
   return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Read `agentAllowKernel` from the host's `settings.json`. Missing file or bad JSON is
+ *  not an error: the flag alone still governs. Returns `true` only when the setting is
+ *  explicitly `true`. (Option A: persistent pre-approval without the CLI flag.) */
+function readSettingsAllowKernel(): boolean {
+  try {
+    const settingsPath = join(getAgentDir(), "settings.json");
+    const content = readFileSync(settingsPath, "utf-8");
+    const settings = JSON.parse(content);
+    return settings.agentAllowKernel === true;
+  } catch {
+    return false;
+  }
 }
 
 /** This package's entry point, resolved from this module, so the child loads the same code. */
@@ -95,8 +111,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
   let promptOpenedWhileBusy = false;
   /**
    * True when the human has approved a `kernel`-level child this session (via the
-   * `--agent-allow-kernel` flag or a UI confirmation dialog). Set once and kept for the
-   * session so a second `kernel` request does not ask again (Q-confinement).
+   * `--agent-allow-kernel` flag, the `agentAllowKernel` setting, or a UI confirmation
+   * dialog). Set once and kept for the session so a second `kernel` request does not ask
+   * again (Q-confinement).
    */
   let kernelApproved = false;
 
@@ -366,8 +383,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       // The --agent-allow-kernel flag pre-approves a kernel-level child for the session.
-      // Without it, the main session with a UI shows a confirmation dialog (Q-confinement).
-      const allowKernel = pi.getFlag(ALLOW_KERNEL_FLAG) === "true";
+      // The `agentAllowKernel` setting in settings.json does the same persistently.
+      // Without either, the main session with a UI shows a confirmation dialog (Q-confinement).
+      const allowKernel = pi.getFlag(ALLOW_KERNEL_FLAG) === "true" || readSettingsAllowKernel();
       const confirmKernel =
         !allowKernel && ctx.hasUI
           ? async (step: { label: string }): Promise<boolean> => {

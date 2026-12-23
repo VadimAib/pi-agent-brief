@@ -2,6 +2,11 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.2.0] — 2026-12-23
+
+### Added
+- **Two more ways to pre-approve `kernel` confinement (Q118).** Besides `--agent-allow-kernel`, the host `settings.json` field `agentAllowKernel: true` persistently pre-approves kernel-level children for every session (option A). And an agent with `confinement: kernel` in its frontmatter implies the author's opt-in to the real process boundary — its steps run at kernel level without an extra dialog (option B). Precedence for `kernel` approval: flag → settings.json → agent frontmatter → UI confirmation dialog (once per session). A headless child without flag/settings/agent-level opt-in still gets a refusal, not a dialog. Pinned by `tests/tool.test.ts` (agent-level opt-in path), `tests/confinement.test.ts` (integration unchanged), and the manual settings.json path.
+
 ## [1.1.1] — 2026-12-23
 
 ### Changed

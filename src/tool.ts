@@ -656,12 +656,16 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
     const effectiveConfinement =
       step.confinement ?? plan.confinement ?? agent.confinement ?? deps.confinementLevel;
 
-    // `kernel` requires explicit human approval: the --agent-allow-kernel flag, or a UI
-    // confirmation in the main session. Without either, the step is refused with a message
+    // `kernel` requires explicit human approval: the --agent-allow-kernel flag, the
+    // `agentAllowKernel` setting, an agent with `confinement: kernel` (option B: the
+    // agent's author already opted into the real process boundary), or a UI confirmation
+    // in the main session. Without any of those, the step is refused with a message
     // naming the flag. A headless child has no one to ask (Q105), so it gets the refusal.
     if (effectiveConfinement === "kernel") {
       if (deps.allowKernel === true) {
-        // The flag is set; kernel is approved.
+        // The flag or the settings.json setting is set; kernel is approved.
+      } else if (agent.confinement === "kernel") {
+        // The agent itself declared kernel confinement; its author opted in (Q-confinement, option B).
       } else if (deps.confirmKernel !== undefined) {
         // Main session with a UI: ask the human.
         const approved = await deps.confirmKernel(step);
@@ -674,11 +678,11 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
             cost: undefined,
             contextPercent: undefined,
             sessionFile: undefined,
-            text: `kernel confinement refused: the human declined the confirmation dialog (set --agent-allow-kernel to pre-approve)`,
+            text: `kernel confinement refused: the human declined the confirmation dialog (set --agent-allow-kernel or agentAllowKernel to pre-approve)`,
           };
         }
       } else {
-        // No flag and no UI: refuse.
+        // No flag, no setting, no agent-level opt-in, no UI: refuse.
         return {
           label: step.label,
           status: "error",
@@ -687,7 +691,7 @@ export async function executePlan(plan: AgentPlan, deps: DispatchDeps): Promise<
           cost: undefined,
           contextPercent: undefined,
           sessionFile: undefined,
-          text: `kernel confinement requires --agent-allow-kernel (kernel is the real process boundary and is slower than policy); set the flag to approve, or lower the level to policy`,
+          text: `kernel confinement requires --agent-allow-kernel or agentAllowKernel=true (kernel is the real process boundary and is slower than policy); set one of those to approve, or lower the level to policy`,
         };
       }
     }

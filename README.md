@@ -45,6 +45,9 @@ Example:
 pi -ne -e ./index.ts --agent-max-tokens 200000 --agent-max-cost-usd 0.50
 ```
 
+**Persistent kernel approval without the CLI flag.** Instead of `--agent-allow-kernel` on every launch, set `agentAllowKernel: true` in the host `settings.json` (`C:\Users\Bia\.pi\agent\settings.json`). Once set, every `kernel`-level child in the session is pre-approved without a dialog.
+
+
 ---
 
 ## Sandbox (`pi-confinement`)
@@ -54,6 +57,7 @@ pi -ne -e ./index.ts --agent-max-tokens 200000 --agent-max-cost-usd 0.50
 - **Detection:** `pi-agent-brief` detects `pi-confinement` at load time via `getAllTools()` (the `confinement_status` tool) and subscribes to its confinement-state events.
 - **Level reporting:** every child run reports the same confinement level that the user sees in the `pi-confinement` status line. The level flows into `RunOutcome.confinementLevel` and into wake-up messages as `[confinement: <level>]`. On the `pi-confinement:state` event bus `level` is always one of `"none"`, `"policy"`, `"kernel"` — never `"unavailable"`. When the backend probe fails, `pi-confinement` sends `level: "none"` together with `probeError`; `pi-agent-brief` interprets any `probeError` as `"unavailable"` locally and fail-closes. The `kernel` level (real process boundary, slower) additionally requires the `--agent-allow-kernel` flag, or a UI confirmation dialog in the main session; a headless child gets a refusal, not a dialog.
 - **Fail closed:** when `pi-confinement` reports `unavailable` (level `"none"` + `probeError` on the bus), `wrapWithSandboxArgv` throws and no child is spawned unsandboxed. A headless child has no one to ask, so degrading to passthrough would be a permission bypass.
+- **Four ways to approve `kernel`:** (1) the `--agent-allow-kernel` CLI flag, (2) `agentAllowKernel: true` in the host `settings.json` (persistent across launches), (3) `confinement: kernel` in the agent's frontmatter — choosing that agent implies the author's opt-in to the real process boundary, so its steps run at kernel level without an extra dialog, or (4) a UI confirmation dialog in the main session (once per session, cached). A headless child without (1)–(3) gets a refusal, not a dialog.
 - **Optional, zero cost by default:** neither `pi-confinement` nor `pi-confinement-core` is a hard dependency. `pi-confinement-core` is an optional peer dependency (`^0.1.0`) loaded dynamically; at sandbox level `"none"` (no `.pi/sandbox.json`) it returns `undefined` and the extension runs exactly as before. The `pi-confinement` extension is never imported statically — when it is not installed, behaviour is unchanged.
 
 Install `pi-confinement` separately from npm:
@@ -344,6 +348,7 @@ are a load error, never ignored.
 | `permissions` | Rule array, see "Permissions model". |
 | `max_cost_usd` | Per-call USD ceiling, see "Budget model". `max_tokens` is no longer a default in the shipped agents; set `maxTokens` on the call or a step when a token ceiling is needed. |
 | `temperature` / `seed` | Forced on the provider payload via `before_provider_request`. |
+| `confinement` | `"none"` / `"policy"` / `"kernel"`. Default confinement for children of this agent, layering `step > call > agent > pi-confinement extension`. `"kernel"` requires pre-approval: `--agent-allow-kernel`, `agentAllowKernel: true` in settings.json, or a UI confirmation dialog (once per session). Choosing an agent with `confinement: kernel` implies opt-in to the real process boundary. |
 | `max_turns`, `inherit_context`, `isolated` | Not part of the load contract in v1 (Q45): an agent carrying any of these fields is a load error, not a silent skip. |
 
 ---
