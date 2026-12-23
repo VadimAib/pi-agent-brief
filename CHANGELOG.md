@@ -2,6 +2,12 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.1.1] — 2026-12-23
+
+### Changed
+- **README wording:** `RunOutcome.confinementLevel` and wake-up tag `[confinement: <level>]` are now named consistently across the Sandbox section. Clarified that on the `pi-confinement:state` bus `level` is always `"none"`/`"policy"`/`"kernel"` — never `"unavailable"`; unavailability is signalled as `probeError`, which the consumer interprets locally. `wrapWithSandboxArgv` fail-closes on `"unavailable"`.
+- **`package.json` / `package-lock.json`:** `pi-confinement-core` moved from `file:../pi-confinement-core` to `^0.1.0` in devDependencies (now a real published dependency, not a local link). Peer-dependency metadata reordered for readability.
+
 ## [1.1.0] — 2026-12-23
 
 ### Added
