@@ -506,6 +506,25 @@ the child is started with `-ne` plus the explicit `--extension`. Installed and
 project-install cases keep `extensions: true` and are discovered at the same path, so the
 host's path-based conflict check does not fire.
 
+## When to use `agent`
+
+`agent` is for **simple, predictable delegation**: one call starts isolated child
+sessions, and when they finish the extension pushes one digest back into the session.
+There is no mid-run control: you cannot hand a running child a new task, switch its model
+mid-task, cancel it individually, or iterate until a criterion. The model that started the
+call does not steer the child while it runs — it only reads the finished digest.
+
+Use `agent` when:
+
+- you need exact per-run token and cost figures,
+- you want an opt-in cost ceiling that can refuse to start new work,
+- the task is one bounded delegation (a single child, or several children run in
+  `tasks[]`/`chain[]` without talking to each other mid-run),
+- you do not need to change what a child is doing while it is still running.
+
+If you need to steer a child mid-run, cancel an individual running child, or iterate a
+child until a criterion is met, that is orchestration — not what `agent` is for.
+
 ## What's not in v1
 
 A full interactive widget/fleet view (the small launch widget is in, Q87), `steer` as a
@@ -525,4 +544,4 @@ ships code, the shipped resources (`agents/`, `prompts/`, `skills/`), `README.md
 
 ---
 
-*Last updated: 2026-12-23, version 1.1.2.*
+*Last updated: 2026-12-26, version 1.3.0.*

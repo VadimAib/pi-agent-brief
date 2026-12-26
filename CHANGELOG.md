@@ -2,6 +2,15 @@
 
 All notable changes to `pi-agent-brief` are documented here.
 
+## [1.3.0] — 2026-12-26
+
+### Added
+- README: "When to use `agent`" section — describes `agent`'s niche (simple, predictable delegation; one call returns one digest; no mid-run steering, cancel, or iterate-until criterion) so the model can distinguish it from orchestration tools without naming them.
+- `promptGuidelines` on the `agent` tool: explicit criteria for when `agent` fits (bounded delegation, exact per-run cost figures, opt-in ceiling) and when it does not (mid-run control: steer, cancel, iterate-until criterion).
+
+### Changed
+- `package.json`: version `1.2.0` → `1.3.0`.
+
 ## [1.2.0] — 2026-12-23
 
 ### Added

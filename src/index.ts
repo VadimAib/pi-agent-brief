@@ -374,7 +374,9 @@ export default function agentExtension(pi: ExtensionAPI): void {
     outputSchema: agentToolOutputSchema,
     promptSnippet: "agent: delegate to an isolated subagent with a hard cost ceiling",
     promptGuidelines: [
+      "Use agent for a simple, predictable delegation: one call returns one digest.",
       "Use agent when a task would flood the context with exploration or produce a large diff.",
+      "Not for mid-run control: steering a child, cancelling it, or iterating until a criterion.",
       "Every agent call reports tokens, cost and elapsed time.",
       "Do not poll agent-result: a background job wakes you with its digest when it finishes.",
       "Call /agents to see the full list of available agents before choosing one.",
